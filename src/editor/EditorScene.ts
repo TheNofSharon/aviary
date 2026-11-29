@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import * as THREE from 'three';
 import {
   drawBranchLeaves,
   drawTreeCrownFront,
@@ -10,6 +11,8 @@ import {
   LevelLayoutDef,
   TreeDef,
   BranchDef,
+  FoliageType,
+  NestStyle,
   FreePerchDef,
   LeafClusterDef,
   SceneryItemDef,
@@ -17,6 +20,79 @@ import {
   getTrunkEdgeAtY,
 } from '../LevelDesignData';
 import { themeFor, getWorldAndStage } from '../data';
+import { buildLeafSprayCluster3D, buildProceduralTree3D, colorizeBarkGeo3D, TreeStyleColors } from '../tree3d';
+import { buildNest3D } from '../bird3d';
+import { getSharedRenderer } from '../Stage3D';
+
+const ED_W = 1280;
+const ED_H = 720;
+const ED_CAM_FOV = 26;
+const ED_CAM_Z = 42;
+const ED_VISIBLE_H = 2 * ED_CAM_Z * Math.tan((ED_CAM_FOV * Math.PI) / 360);
+const ED_PX_PER_UNIT = ED_H / ED_VISIBLE_H;
+
+function edToWorld(px: number, py: number, wz = 0): THREE.Vector3 {
+  const scaleAtZ = (ED_CAM_Z - wz) / ED_CAM_Z;
+  const wx = ((px - ED_W / 2) / ED_PX_PER_UNIT) * scaleAtZ;
+  const wy = ((ED_H / 2 - py) / ED_PX_PER_UNIT) * scaleAtZ;
+  return new THREE.Vector3(wx, wy, wz);
+}
+
+function getEditorTreeColors(style: string, isBirch = false, foliageType?: FoliageType): TreeStyleColors {
+  if (foliageType === 'blossoms' || style === 'sakura') {
+    return {
+      barkDark: 0x2e151b,
+      barkMid: 0x522831,
+      barkLight: 0x7d424e,
+      leafDark: 0xbe185d,
+      leafMid: 0xf472b6,
+      leafLight: 0xfbcfe8,
+      leafRim: 0xfff1f2,
+    };
+  }
+  if (foliageType === 'pine_needles' || style === 'pine') {
+    return {
+      barkDark: 0x271c15,
+      barkMid: 0x433226,
+      barkLight: 0x6b513e,
+      leafDark: 0x064e3b,
+      leafMid: 0x047857,
+      leafLight: 0x34d399,
+      leafRim: 0xa7f3d0,
+    };
+  }
+  if (isBirch || style === 'birch') {
+    return {
+      barkDark: 0x475569,
+      barkMid: 0xcbd5e1,
+      barkLight: 0xf8fafc,
+      leafDark: 0x15803d,
+      leafMid: 0x22c55e,
+      leafLight: 0x86efac,
+      leafRim: 0xdcfce7,
+    };
+  }
+  if (style === 'basalt') {
+    return {
+      barkDark: 0x18181b,
+      barkMid: 0x27272a,
+      barkLight: 0x52525b,
+      leafDark: 0x7c2d12,
+      leafMid: 0xea580c,
+      leafLight: 0xfbbf24,
+      leafRim: 0xfef08a,
+    };
+  }
+  return {
+    barkDark: 0x3e2210,
+    barkMid: 0x6e4222,
+    barkLight: 0x9e663a,
+    leafDark: 0x166534,
+    leafMid: 0x22c55e,
+    leafLight: 0x86efac,
+    leafRim: 0xdcfce7,
+  };
+}
 
 export type SelectionType = 'tree' | 'branch' | 'nest' | 'freePerch' | 'leafCluster' | 'scenery' | 'none';
 
@@ -46,6 +122,11 @@ export class EditorScene extends Phaser.Scene {
   private trunkGfx!: Phaser.GameObjects.Graphics;
   private fgGfx!: Phaser.GameObjects.Graphics;
   private gizmoGfx!: Phaser.GameObjects.Graphics;
+  private threeScene?: THREE.Scene;
+  private threeCam?: THREE.PerspectiveCamera;
+  private threeEnvGroup?: THREE.Group;
+  private threeCanvasTex?: Phaser.Textures.CanvasTexture;
+  private threeDisplayImage?: Phaser.GameObjects.Image;
   private sceneryImages: Phaser.GameObjects.Image[] = [];
   private gizmoHandles: Phaser.GameObjects.Container[] = [];
   private treeContextGizmos: { treeIndex: number; handles: Phaser.GameObjects.Container[] }[] = [];
@@ -320,153 +401,153 @@ export class EditorScene extends Phaser.Scene {
     this.trunkGfx.clear();
     this.fgGfx.clear();
 
-    const canopy = this.canopyGfx;
-    const trunkGfx = this.trunkGfx;
-    const fgGfx = this.fgGfx;
-
-    const rnd = new Phaser.Math.RandomDataGenerator(['editor_tree_rnd_' + (this.layout.worldId || 1)]);
-    const V = (x: number, y: number) => new Phaser.Math.Vector2(x, y);
-
-    const drawCurvedBough = (def: BranchDef, style: string) => {
-      const { x: x1, y: y1Target, from, startW, endW, isBirch } = def;
-      const x0 = from[0];
-      const y0 = from[1];
-      const y1 = y1Target + 8;
-      const midX = (x0 + x1) / 2;
-      const midY = (y0 + y1) / 2 - 12;
-      const steps = 12;
-      const pts: { x: number; y: number; w: number }[] = [];
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const inv = 1 - t;
-        const px = inv * inv * x0 + 2 * inv * t * midX + t * t * x1;
-        const py = inv * inv * y0 + 2 * inv * t * midY + t * t * y1;
-        const w = Phaser.Math.Linear(startW, endW, t);
-        pts.push({ x: px, y: py, w });
-      }
-
-      let bOutline = 0x3e200c;
-      let bBase = 0x6b3f1f;
-      let bLight = 0x93592b;
-
-      if (isBirch || style === 'birch') {
-        bOutline = 0x334155;
-        bBase = 0xe2e8f0;
-        bLight = 0xf8fafc;
-      } else if (style === 'mangrove' || style === 'kapok') {
-        bOutline = 0x141a0b;
-        bBase = 0x334125;
-        bLight = 0x5a6d36;
-      } else if (style === 'sakura') {
-        bOutline = 0x1b0e0c;
-        bBase = 0x4a2522;
-        bLight = 0x7c3a2d;
-      } else if (style === 'pine') {
-        bOutline = 0x221a14;
-        bBase = 0x382d24;
-        bLight = 0x5a483a;
-      } else if (style === 'basalt') {
-        bOutline = 0x09070c;
-        bBase = 0x221f29;
-        bLight = 0x484252;
-      }
-
-      for (let i = 0; i < pts.length - 1; i++) {
-        trunkGfx.lineStyle(pts[i].w + 3, bOutline, 1);
-        trunkGfx.lineBetween(pts[i].x, pts[i].y + 3, pts[i + 1].x, pts[i + 1].y + 3);
-      }
-      for (let i = 0; i < pts.length - 1; i++) {
-        trunkGfx.lineStyle(pts[i].w, bBase, 1);
-        trunkGfx.lineBetween(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
-      }
-      for (let i = 0; i < pts.length - 1; i++) {
-        trunkGfx.lineStyle(Math.max(2, pts[i].w * 0.35), bLight, 0.7);
-        trunkGfx.lineBetween(pts[i].x, pts[i].y - pts[i].w * 0.28, pts[i + 1].x, pts[i + 1].y - pts[i + 1].w * 0.28);
-      }
-
-      if (isBirch || style === 'birch') {
-        trunkGfx.lineStyle(2, 0x1e293b, 0.85);
-        trunkGfx.lineBetween(midX - 4, midY - 2, midX + 4, midY - 2);
-      } else if (style === 'basalt') {
-        trunkGfx.lineStyle(1.8, 0xef4444, 0.9);
-        trunkGfx.lineBetween(x0, y0 - 2, x1, y1 - 2);
-        trunkGfx.lineStyle(1.0, 0xfbbf24, 0.95);
-        trunkGfx.lineBetween(x0, y0 - 2, x1, y1 - 2);
-      } else if (style === 'mangrove' || style === 'kapok') {
-        trunkGfx.fillStyle(0x10b981, 0.8);
-        trunkGfx.fillCircle(midX - 10, midY - 6, 4);
-        trunkGfx.fillCircle(midX + 12, midY - 5, 3.5);
-      } else if (style === 'sakura') {
-        trunkGfx.fillStyle(0xfbcfe8, 0.9);
-        trunkGfx.fillCircle(x1 - 8, y1 + 4, 4);
-        trunkGfx.fillCircle(x1 + 8, y1 + 4, 4);
-        trunkGfx.fillStyle(0xec4899, 1);
-        trunkGfx.fillCircle(x1, y1 + 6, 3);
-      }
-
-      trunkGfx.fillStyle(bBase, 1);
-      trunkGfx.fillCircle(x1, y1, endW * 0.65);
-
-      // Render Nest if attached
-      if (def.nest) {
-        const nx = def.nestX ?? x1;
-        const ny = def.nestY ?? (y1 - 2);
-        fgGfx.fillStyle(0x3e200c, 1);
-        fgGfx.fillEllipse(nx, ny, 34, 16);
-        fgGfx.fillStyle(0x5a3418, 1);
-        fgGfx.fillEllipse(nx, ny - 2, 28, 12);
-        fgGfx.fillStyle(0x1e1006, 1);
-        fgGfx.fillEllipse(nx, ny - 4, 22, 8);
-      }
-    };
-
+    // Update sub-branch from coordinates so gizmo handles stay synced
     for (const tree of this.layout.trees) {
-      this.drawTreeStructure(tree, canopy, trunkGfx, fgGfx, rnd, V);
+      for (let bIdx = 0; bIdx < tree.branches.length; bIdx++) {
+        const def = tree.branches[bIdx];
+        if (def.parentBranchIndex !== undefined && def.parentBranchIndex !== bIdx && tree.branches[def.parentBranchIndex]) {
+          const p = tree.branches[def.parentBranchIndex];
+          const pDx = p.x - p.from[0];
+          const pDy = (p.y + 8) - p.from[1];
+          const pLen = Math.hypot(pDx, pDy) || 1;
+          const pCurve = p.curve ?? 0;
+          const pMidX = (p.from[0] + p.x) / 2 - (pDy / pLen) * pCurve;
+          const pMidY = (p.from[1] + p.y + 8) / 2 - 12 + (pDx / pLen) * pCurve;
+          const t = Math.min(0.95, Math.max(0.05, def.tSocket ?? 0.6));
+          const invT = 1 - t;
+          def.from[0] = Math.round(invT * invT * p.from[0] + 2 * invT * t * pMidX + t * t * p.x);
+          def.from[1] = Math.round(invT * invT * p.from[1] + 2 * invT * t * pMidY + t * t * (p.y + 8));
+        }
+      }
+    }
+
+    const renderer = getSharedRenderer();
+    if (!renderer) return;
+
+    if (!this.threeScene) {
+      this.threeScene = new THREE.Scene();
+      this.threeCam = new THREE.PerspectiveCamera(ED_CAM_FOV, ED_W / ED_H, 0.5, 160);
+      this.threeCam.position.set(0, 0, ED_CAM_Z);
+      this.threeCam.lookAt(0, 0, 0);
+
+      const hemi = new THREE.HemisphereLight(0xfef9c3, 0x3f6212, 1.35);
+      this.threeScene.add(hemi);
+      const sun = new THREE.DirectionalLight(0xfffbeb, 2.2);
+      sun.position.set(-14, 24, 22);
+      sun.castShadow = true;
+      this.threeScene.add(sun);
+      const fill = new THREE.DirectionalLight(0xbae6fd, 0.85);
+      fill.position.set(16, 8, 18);
+      this.threeScene.add(fill);
+
+      this.threeEnvGroup = new THREE.Group();
+      this.threeScene.add(this.threeEnvGroup);
+    }
+
+    if (!this.threeCanvasTex) {
+      const texKey = '__editor_stage3d_rt__';
+      if (this.textures.exists(texKey)) {
+        this.textures.remove(texKey);
+      }
+      this.threeCanvasTex = this.textures.createCanvas(texKey, ED_W, ED_H) ?? undefined;
+      if (this.threeCanvasTex) {
+        this.threeDisplayImage = this.add.image(ED_W / 2, ED_H / 2, texKey).setDepth(3);
+      }
+    }
+
+    if (!this.threeEnvGroup || !this.threeScene || !this.threeCam || !this.threeCanvasTex) return;
+    this.threeEnvGroup.clear();
+
+    // Build all 3D procedural trees & 3D custom nests
+    for (const tree of this.layout.trees) {
+      const cols = getEditorTreeColors(tree.style, tree.style === 'birch');
+      const res = buildProceduralTree3D(
+        tree,
+        cols,
+        (st, isB, ft) => getEditorTreeColors(st, isB, ft),
+        edToWorld,
+        ED_PX_PER_UNIT,
+        ED_W
+      );
+      this.threeEnvGroup.add(res.group);
+
+      // Render 3D nests on branches with nest: true
       for (let bIdx = 0; bIdx < tree.branches.length; bIdx++) {
         const b = tree.branches[bIdx];
-        drawBranchLeaves(b, tree.style, canopy, fgGfx, bIdx);
-        drawCurvedBough(b, tree.style);
+        if (!b.nest) continue;
+        const curve = res.branchCurves[bIdx];
+        const nx = b.nestX ?? b.x;
+        const ny = b.nestY ?? b.y;
+        let nestPos = edToWorld(nx, ny + 4, -0.65);
+        if (curve) {
+          const targetW = edToWorld(nx, ny + 4, curve.getPointAt(1).z);
+          let bestU = 0.88;
+          let bestD = Infinity;
+          for (let s = 0; s <= 16; s++) {
+            const u = s / 16;
+            const pt = curve.getPointAt(u);
+            const d = Math.hypot(pt.x - targetW.x, pt.y - targetW.y);
+            if (d < bestD) {
+              bestD = d;
+              bestU = u;
+            }
+          }
+          const spinePt = curve.getPointAt(bestU);
+          const r = res.branchRadiusAt(bIdx, bestU);
+          nestPos = new THREE.Vector3(spinePt.x, spinePt.y + r * 0.72, spinePt.z + 0.08);
+        }
+        const style: NestStyle = b.nestStyle ?? 'twig_cup';
+        const nestMesh = buildNest3D(6, style);
+        nestMesh.scale.setScalar(0.82 * (b.nestScale ?? 1.0));
+        nestMesh.position.copy(nestPos);
+        this.threeEnvGroup.add(nestMesh);
       }
     }
 
-    // Render Free Standalone Perches & Nests placed anywhere!
-    if (this.layout.freePerches) {
-      for (const fp of this.layout.freePerches) {
-        if (fp.isNest) {
-          fgGfx.fillStyle(0x3e200c, 1);
-          fgGfx.fillEllipse(fp.x, fp.y, 34, 16);
-          fgGfx.fillStyle(0x5a3418, 1);
-          fgGfx.fillEllipse(fp.x, fp.y - 2, 28, 12);
-          fgGfx.fillStyle(0x1e1006, 1);
-          fgGfx.fillEllipse(fp.x, fp.y - 4, 22, 8);
-        } else {
-          fgGfx.fillStyle(0x6b3f1f, 1);
-          fgGfx.fillCircle(fp.x, fp.y, 8);
-          fgGfx.lineStyle(2, 0x93592b, 1);
-          fgGfx.strokeCircle(fp.x, fp.y, 8);
-        }
-        if (fp.leaves) {
-          drawStandaloneLeafCluster(
-            { x: fp.x, y: fp.y + 4, scale: 0.65 },
-            this.layout.trees[0]?.style || 'oak',
-            canopy,
-            fgGfx
-          );
-        }
-      }
-    }
-
-    // Render Standalone Leaf Clusters placed anywhere!
+    // Standalone leaf clusters
+    const defaultStyle = this.layout.trees[0]?.style || 'oak';
+    const styleCols = getEditorTreeColors(defaultStyle);
     if (this.layout.leafClusters) {
       for (const lc of this.layout.leafClusters) {
-        drawStandaloneLeafCluster(
-          lc,
-          this.layout.trees[0]?.style || 'oak',
-          canopy,
-          fgGfx
-        );
+        const sc = lc.scale ?? 1;
+        const cluster = buildLeafSprayCluster3D(58 * sc, 42 * sc, styleCols, ED_PX_PER_UNIT, undefined, defaultStyle);
+        cluster.position.copy(edToWorld(lc.x, lc.y, -2.0));
+        this.threeEnvGroup.add(cluster);
       }
     }
+
+    // Free perches & free nests
+    if (this.layout.freePerches) {
+      for (const fp of this.layout.freePerches) {
+        const p0 = edToWorld(fp.x - 42, fp.y + 8, -0.8);
+        const p1 = edToWorld(fp.x, fp.y + 4, -0.4);
+        const p2 = edToWorld(fp.x + 42, fp.y + 6, -0.8);
+        const curve = new THREE.CatmullRomCurve3([p0, p1, p2]);
+        const geo = new THREE.TubeGeometry(curve, 16, 10 / ED_PX_PER_UNIT, 12, false);
+        colorizeBarkGeo3D(geo, styleCols.barkDark, styleCols.barkMid, styleCols.barkLight);
+        geo.computeVertexNormals();
+        const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }));
+        this.threeEnvGroup.add(mesh);
+
+        if (fp.isNest) {
+          const nestMesh = buildNest3D(6, 'twig_cup');
+          nestMesh.scale.setScalar(0.82);
+          nestMesh.position.copy(edToWorld(fp.x, fp.y + 2, -0.32));
+          this.threeEnvGroup.add(nestMesh);
+        }
+        if (fp.leaves) {
+          const cluster = buildLeafSprayCluster3D(44, 32, styleCols, ED_PX_PER_UNIT, undefined, defaultStyle);
+          cluster.position.copy(edToWorld(fp.x, fp.y + 6, -1.1));
+          this.threeEnvGroup.add(cluster);
+        }
+      }
+    }
+
+    renderer.render(this.threeScene, this.threeCam);
+    const ctx = this.threeCanvasTex.getContext();
+    ctx.clearRect(0, 0, ED_W, ED_H);
+    ctx.drawImage(renderer.domElement, 0, 0, ED_W, ED_H);
+    this.threeCanvasTex.refresh();
   }
 
   private drawTreeStructure(
@@ -709,28 +790,78 @@ export class EditorScene extends Phaser.Scene {
       allTreeHandles.push(scaleHandle);
       this.gizmoHandles.push(scaleHandle);
 
+      // E. Trunk Bend / Curvature Handle (〰️ BEND)
+      const midTrunkY = (baseY + topY) / 2;
+      const midTrunkX = tree.trunkX + (tree.trunkCurve ?? 0);
+      const bendHandle = this.add.container(midTrunkX, midTrunkY).setDepth(115);
+      const bg = this.add.graphics();
+      bg.fillStyle(0xd97706, 1);
+      bg.fillRoundedRect(-32, -11, 64, 22, 6);
+      bg.lineStyle(1.5, 0xfde68a, 1);
+      bg.strokeRoundedRect(-32, -11, 64, 22, 6);
+      const bgTxt = this.add.text(0, 0, '〰️ BEND', {
+        fontFamily: 'sans-serif',
+        fontSize: '9px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+      }).setOrigin(0.5);
+      bendHandle.add([bg, bgTxt]);
+      bendHandle.setSize(64, 22).setInteractive({ useHandCursor: true, draggable: true });
+      bendHandle.on('drag', (p: Phaser.Input.Pointer, dragX: number) => {
+        if (p.button !== 0 || this.isPanning) return;
+        tree.trunkCurve = Math.round(Phaser.Math.Clamp(dragX - tree.trunkX, -90, 90));
+        bendHandle.x = tree.trunkX + tree.trunkCurve;
+        this.renderTrees();
+        this.updateGizmoVisuals();
+        this.onLayoutModified?.();
+      });
+      bendHandle.on('pointerdown', (p: Phaser.Input.Pointer) => {
+        if (p.button !== 0) return;
+        p.event.stopPropagation();
+      });
+      allTreeHandles.push(bendHandle);
+      this.gizmoHandles.push(bendHandle);
+
       this.treeContextGizmos.push({
         treeIndex: tIdx,
-        handles: [trimHandle, canHandle, spreadHandle, scaleHandle],
+        handles: [trimHandle, canHandle, spreadHandle, scaleHandle, bendHandle],
       });
 
       // 2. Branch Handles
       tree.branches.forEach((b, bIdx) => {
-        // Trunk Socket Handle (Orange)
+        const isSubBranch = b.parentBranchIndex !== undefined && tree.branches[b.parentBranchIndex] !== undefined;
+
+        // Trunk / Parent Socket Handle (Orange or Teal for Sub-Branch)
         const sHandle = this.add.container(b.from[0], b.from[1]).setDepth(110);
         const sg = this.add.graphics();
-        sg.fillStyle(0xc2410c, 1);
-        sg.fillCircle(0, 0, 8);
-        sg.lineStyle(2, 0xffedd5, 1);
-        sg.strokeCircle(0, 0, 8);
-        sHandle.add(sg);
-        sHandle.setSize(20, 20).setInteractive({ useHandCursor: true, draggable: true });
+        sg.fillStyle(isSubBranch ? 0x0d9488 : 0xc2410c, 1);
+        sg.fillCircle(0, 0, isSubBranch ? 9 : 8);
+        sg.lineStyle(2, isSubBranch ? 0x99f6e4 : 0xffedd5, 1);
+        sg.strokeCircle(0, 0, isSubBranch ? 9 : 8);
+        if (isSubBranch) {
+          const sIcon = this.add.text(0, 0, '🌿', { fontSize: '8px' }).setOrigin(0.5);
+          sHandle.add([sg, sIcon]);
+        } else {
+          sHandle.add(sg);
+        }
+        sHandle.setSize(22, 22).setInteractive({ useHandCursor: true, draggable: true });
 
         sHandle.on('drag', (p: Phaser.Input.Pointer, dragX: number, dragY: number) => {
           if (p.button !== 0 || this.isPanning) return;
-          b.from[0] = Math.round(Phaser.Math.Clamp(dragX, 20, 1260));
-          b.from[1] = Math.round(Phaser.Math.Clamp(dragY, 120, 640));
-          sHandle.setPosition(b.from[0], b.from[1]);
+          if (isSubBranch && b.parentBranchIndex !== undefined) {
+            const pBranch = tree.branches[b.parentBranchIndex];
+            if (pBranch) {
+              const pDx = pBranch.x - pBranch.from[0];
+              const pDy = pBranch.y - pBranch.from[1];
+              const pLenSq = pDx * pDx + pDy * pDy || 1;
+              const t = Phaser.Math.Clamp(((dragX - pBranch.from[0]) * pDx + (dragY - pBranch.from[1]) * pDy) / pLenSq, 0.1, 0.9);
+              b.tSocket = Math.round(t * 100) / 100;
+            }
+          } else {
+            b.from[0] = Math.round(Phaser.Math.Clamp(dragX, 20, 1260));
+            b.from[1] = Math.round(Phaser.Math.Clamp(dragY, 120, 640));
+            sHandle.setPosition(b.from[0], b.from[1]);
+          }
           this.renderTrees();
           this.updateGizmoVisuals();
           this.onLayoutModified?.();
@@ -744,6 +875,49 @@ export class EditorScene extends Phaser.Scene {
 
         allTreeHandles.push(sHandle);
         this.gizmoHandles.push(sHandle);
+
+        // Branch Curvature Handle (Green Diamond / Circle at curve peak)
+        const bDx = b.x - b.from[0];
+        const bDy = (b.y + 8) - b.from[1];
+        const bLen = Math.hypot(bDx, bDy) || 1;
+        const bCurve = b.curve ?? 0;
+        const midX = (b.from[0] + b.x) / 2 - (bDy / bLen) * bCurve;
+        const midY = (b.from[1] + b.y + 8) / 2 - 12 + (bDx / bLen) * bCurve;
+
+        const cHandle = this.add.container(midX, midY).setDepth(111);
+        const cg = this.add.graphics();
+        cg.fillStyle(0x059669, 1);
+        cg.fillCircle(0, 0, 8);
+        cg.lineStyle(2, 0xa7f3d0, 1);
+        cg.strokeCircle(0, 0, 8);
+        const cIcon = this.add.text(0, 0, '〰️', { fontSize: '8px' }).setOrigin(0.5);
+        cHandle.add([cg, cIcon]);
+        cHandle.setSize(20, 20).setInteractive({ useHandCursor: true, draggable: true });
+
+        cHandle.on('drag', (p: Phaser.Input.Pointer, dragX: number, dragY: number) => {
+          if (p.button !== 0 || this.isPanning) return;
+          const baseMidX = (b.from[0] + b.x) / 2;
+          const baseMidY = (b.from[1] + b.y + 8) / 2 - 12;
+          const curDx = b.x - b.from[0];
+          const curDy = (b.y + 8) - b.from[1];
+          const curLen = Math.hypot(curDx, curDy) || 1;
+          const nx = -curDy / curLen;
+          const ny = curDx / curLen;
+          const proj = (dragX - baseMidX) * (-nx) + (dragY - baseMidY) * ny;
+          b.curve = Math.round(Phaser.Math.Clamp(proj, -70, 70));
+          this.renderTrees();
+          this.updateGizmoVisuals();
+          this.onLayoutModified?.();
+        });
+
+        cHandle.on('pointerdown', (p: Phaser.Input.Pointer) => {
+          if (p.button !== 0) return;
+          p.event.stopPropagation();
+          this.select({ type: 'branch', treeIndex: tIdx, branchIndex: bIdx });
+        });
+
+        allTreeHandles.push(cHandle);
+        this.gizmoHandles.push(cHandle);
 
         // Branch Perch Handle (Cyan)
         const pHandle = this.add.container(b.x, b.y).setDepth(110);
@@ -931,8 +1105,12 @@ export class EditorScene extends Phaser.Scene {
         g.strokeCircle(b.from[0], b.from[1], 12);
         g.strokeCircle(b.x, b.y, 16);
 
-        const midX = (b.from[0] + b.x) / 2;
-        const midY = (b.from[1] + b.y) / 2 - 12;
+        const bDx = b.x - b.from[0];
+        const bDy = (b.y + 8) - b.from[1];
+        const bLen = Math.hypot(bDx, bDy) || 1;
+        const bCurve = b.curve ?? 0;
+        const midX = (b.from[0] + b.x) / 2 - (bDy / bLen) * bCurve;
+        const midY = (b.from[1] + b.y + 8) / 2 - 12 + (bDx / bLen) * bCurve;
         const curve = new Phaser.Curves.QuadraticBezier(
           new Phaser.Math.Vector2(b.from[0], b.from[1]),
           new Phaser.Math.Vector2(midX, midY),

@@ -8,6 +8,12 @@ import { loadSave } from './data';
 const save = loadSave();
 setAudioSettings(save.soundEnabled ?? true, save.musicEnabled ?? true);
 
+// Enable crisp text resolution across all Phaser text objects on high-DPI/retina displays
+const dpr = Math.max(1, Math.min(2, Math.round(window.devicePixelRatio || 1)));
+if (Phaser.GameObjects?.TextStyle?.prototype) {
+  (Phaser.GameObjects.TextStyle.prototype as any).resolution = dpr;
+}
+
 const unlockAudio = () => {
   const c = getAudioContext();
   if (c && c.state === 'suspended') {
@@ -39,7 +45,7 @@ const game = new Phaser.Game({
   render: {
     antialias: true,
     antialiasGL: true,
-    roundPixels: false,
+    roundPixels: true,
     powerPreference: 'high-performance',
   },
   audio: {
@@ -50,3 +56,4 @@ const game = new Phaser.Game({
 });
 
 (window as any).game = game;
+

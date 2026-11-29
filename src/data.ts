@@ -85,7 +85,7 @@ export const WORLDS: WorldDef[] = [
     stages: [
       { stage: 1, name: 'The Nest Mother', briefing: 'Introducing Mama Songbird! She flies freely, never needs feeding, and lays eggs in cozy nests that hatch into songbirds.', baseEggCost: 1800 },
       { stage: 2, name: 'Breeder Symbiosis', briefing: 'Let Mama Songbird supply continuous chicks to grow your flock and feed your Raptors!', baseEggCost: 2300 },
-      { stage: 3, name: 'Tree Creepers & Toucans', briefing: 'Raise Tree Creepers to crunch feeder chicks into beetles, and Toucans to turn beetles into pearls!', baseEggCost: 2800 },
+      { stage: 3, name: 'Orchid Mantises & Chameleons', briefing: 'Raise Orchid Mantises to hunt feeder chicks for Orchid Moths, and Canopy Chameleons to turn moths into Sun Amber!', baseEggCost: 2800 },
       { stage: 4, name: 'Sanctuary Incursion', briefing: 'Heavy dual-hawk and creeping viper raids are testing your flock defenses.', baseEggCost: 3400 },
       { stage: 5, name: 'Blossom Grand Finale', briefing: 'Overcome the Gourmet Vulture and predator waves to hatch Chirpy the Cricket and conquer World 3!', baseEggCost: 4000 },
     ],
@@ -141,32 +141,32 @@ export const PETS: PetDef[] = [
   { key: 'badger', name: 'Barnaby', role: 'Truffle Forager', desc: 'Occasionally digs into the soil to unearth wild truffles worth 20 feathers.', stageReq: 2, stageLabel: '1-2' },
   { key: 'squirrel', name: 'Nutty', role: 'Acorn Sniper', desc: 'Stands guard on perches and hurls acorns at predators to stun and damage them.', stageReq: 3, stageLabel: '1-3' },
   { key: 'porcupine', name: 'Bristle', role: 'Quill Defender', desc: 'Bristles razor-sharp quills to bounce and damage low-diving and leaping predators.', stageReq: 4, stageLabel: '1-4' },
-  { key: 'robin', name: 'Rusty', role: 'Wild Berry Forager', desc: 'Forages the underbrush to periodically drop sweet elderberries worth 35 coins.', stageReq: 5, stageLabel: '1-5' },
+  { key: 'robin', name: 'Rusty', role: 'Dawn Songster', desc: 'Flies from branch to branch and sings a joyful Dawn Chorus that inspires every bird in the sanctuary to immediately drop coins and feathers!', stageReq: 5, stageLabel: '1-5' },
 
   // World 2 Companions (Stages 2-1 to 2-5)
-  { key: 'mama', name: 'Mama Dove', role: 'Flock Mother', desc: 'Flies freely and periodically lays warm eggs in completed nests that hatch into songbirds without needing food!', stageReq: 6, stageLabel: '2-1' },
+  { key: 'mama', name: 'Mama Songbird', role: 'Flock Mother', desc: 'Brings her own exclusive nest! Flies freely, lays warm eggs in her nest, and sits on them to hatch free songbird chicks without needing food!', stageReq: 6, stageLabel: '2-1' },
   { key: 'woodpecker', name: 'Pip', role: 'Canopy Drummer', desc: 'Takes 5 minutes to excavate a tree-hollow roost. Drums the oak canopy to drop basic Level 1 seeds whenever birds are hungry.', stageReq: 7, stageLabel: '2-2' },
   { key: 'butterfly', name: 'Flutter', role: 'Sky Sweeper', desc: 'Flutters through the sky and catches airborne coins and floating seeds mid-air.', stageReq: 8, stageLabel: '2-3' },
-  { key: 'magpie', name: 'Grimm', role: 'Treasure Thief', desc: 'Scavenges outside the aviary to periodically bring back shiny stolen loot bags worth 200c.', stageReq: 9, stageLabel: '2-4' },
-  { key: 'otter', name: 'River', role: 'River Pearl Diver', desc: 'Dives into the stream bed to retrieve sparkling river pearls worth 100 coins.', stageReq: 10, stageLabel: '2-5' },
+  { key: 'magpie', name: 'Grimm', role: 'Shinobi Monkey', desc: 'Naruto-runs with his arms swept back and leaps into the trees! Weaves Naruto hand signs (Tiger • Snake • Crossed-Fingers) to summon 3 Shadow Clones that rush enemies for light damage and poof into ninja smoke!', stageReq: 9, stageLabel: '2-4' },
+  { key: 'otter', name: 'Gully', role: 'Pouch Guardian', desc: 'Sucks Baby and Fledgling birds safely into his giant throat pouch whenever predators attack, releasing them once the coast is clear!', stageReq: 10, stageLabel: '2-5' },
 
   // World 3 Companions (Stages 3-1 to 3-5)
-  { key: 'snail', name: 'Mossy', role: 'Time Dilator', desc: 'Emits a calming aura that slows down falling coins and seeds by 40% so nothing gets lost.', stageReq: 11, stageLabel: '3-1' },
+  { key: 'snail', name: 'Mossy', role: 'Time Dilator', desc: 'Periodically unleashes Chrono Snail Time, slowing down all enemies, drops, and birds to 28% bullet-time while leaving an iridescent trail of time-warp slime!', stageReq: 11, stageLabel: '3-1' },
   { key: 'mole', name: 'Rocky', role: 'Demolitionist', desc: 'Tosses explosive pinecones up from underground burrows that burst into coins when clicked.', stageReq: 12, stageLabel: '3-2' },
   { key: 'hound', name: 'Bramble', role: 'Flock Protector', desc: 'Barks fiercely to stun predators for 1.5s and herds chicks into safe hollows.', stageReq: 13, stageLabel: '3-3' },
   { key: 'owl', name: 'Hoot', role: 'Night Sentry', desc: 'Flashes radar warning rings where predators are about to spawn and reveals enemy HP.', stageReq: 14, stageLabel: '3-4' },
   { key: 'cricket', name: 'Chirpy', role: 'Harmony Musician', desc: 'Plays a soothing meadow melody that calms hungry birds, extending their hunger timer by 30%.', stageReq: 15, stageLabel: '3-5' },
 
   // World 4 Companions (Stages 4-1 to 4-5)
-  { key: 'frog', name: 'Bouncer', role: 'Canopy Springer', desc: 'Leaps high off branches to headbutt descending predators back into the upper sky.', stageReq: 16, stageLabel: '4-1' },
+  { key: 'frog', name: 'Bouncer', role: 'Canopy Springer', desc: 'Snaps out an elastic tongue punch to knock nearby predators off branches or back into the sky, and passively slows aerial predators by 10%.', stageReq: 16, stageLabel: '4-1' },
   { key: 'hummingbird', name: 'Zephyr', role: 'Updraft Blower', desc: 'Flaps furious wings under falling seeds to blow them back upward toward hungry birds.', stageReq: 17, stageLabel: '4-2' },
-  { key: 'firefly', name: 'Sparky', role: 'Solar Energizer', desc: 'Illuminates the canopy and charges mature birds to drop rare glowing sparks.', stageReq: 18, stageLabel: '4-3' },
+  { key: 'firefly', name: 'Sparky', role: 'Lantern Guardian', desc: 'Illuminates the canopy and wraps birds in golden Light Shields that block a predator attack and flash-burn nearby enemies.', stageReq: 18, stageLabel: '4-3' },
   { key: 'ferret', name: 'Fang', role: 'Apex Biter', desc: 'Fierce aerial acrobat! Leaps directly onto invading predators with vicious bite attacks.', stageReq: 19, stageLabel: '4-4' },
   { key: 'chameleon', name: 'Echo', role: 'Master Shapeshifter', desc: 'Click Echo anytime to morph him into ANY companion in the sanctuary!', stageReq: 20, stageLabel: '4-5' },
 
   // Bonus Master Champions (Trophy Room & Sanctuary)
-  { key: 'hen', name: 'Goldie', role: 'Golden Egg Layer', desc: 'Lays golden eggs worth 250 coins in campaign or 5 gems in My Aviary.', stageReq: 21, stageLabel: 'Bonus' },
-  { key: 'nightingale', name: 'Melody', role: 'Grand Siren', desc: 'Her celestial song inspires all birds to double their feather yields.', stageReq: 22, stageLabel: 'Master' },
+  { key: 'hen', name: 'Goldie', role: 'Golden Decoy Layer', desc: 'Lays gleaming Golden Decoy Eggs that force all enemies to switch targets to the egg before detonating in a solar stun-flash and showering gold!', stageReq: 21, stageLabel: 'Bonus' },
+  { key: 'nightingale', name: 'Melody & Joey', role: 'Lullaby Koala & Baby', desc: 'Mother Koala & her Baby Joey cling to a tree trunk! Whenever baby Joey wakes up, Mama sings a sweet Meryl-timed lullaby to put the baby back to sleep, dropping a coin and making a nearby predator drowsy.', stageReq: 22, stageLabel: 'Master' },
   { key: 'phoenix_chick', name: 'Asher', role: 'Solar Angel', desc: 'Periodically casts holy embers to revive starved birds.', stageReq: 23, stageLabel: 'Master' },
   { key: 'dragonfly', name: 'Dart', role: 'Aerial Striker', desc: 'Zooms across the sky at hyper-speed, stunning and damaging predators it passes through.', stageReq: 24, stageLabel: 'Master' },
 ];
@@ -236,7 +236,7 @@ export function maxPets(_level?: number) {
   return 3;
 }
 
-export type PredatorKind = 'hawk' | 'crow' | 'wyvern' | 'cat' | 'snake' | 'raccoon' | 'spider' | 'weasel' | 'glutton' | 'bombardier' | 'vulture' | 'bat';
+export type PredatorKind = 'hawk' | 'crow' | 'wyvern' | 'cat' | 'snake' | 'raccoon' | 'spider' | 'weasel' | 'glutton' | 'bombardier' | 'vulture' | 'bat' | 'drone';
 
 export interface WaveEnemy {
   kind: PredatorKind;
@@ -399,18 +399,18 @@ export function difficulty(level: number): Difficulty {
         if (ws.stageNum === 2) {
           return waveIndex === 0
             ? [
-                { kind: 'glutton', hp: 14, label: 'Gorgon the Glutton' },
+                { kind: 'glutton', hp: 14, label: 'Black Bear' },
                 { kind: 'weasel', hp: 48, label: 'Sly Woodland Weasel' },
               ]
             : [
-                { kind: 'glutton', hp: 16, label: 'Gorgon the Glutton' },
+                { kind: 'glutton', hp: 16, label: 'Black Bear' },
                 { kind: 'weasel', hp: 54 + waveIndex * 2, label: 'Sly Woodland Weasel' },
                 { kind: 'spider', hp: 50, label: 'Canopy Silk Spider' },
               ];
         }
         if (ws.stageNum === 3) {
           return [
-            { kind: 'glutton', hp: 16, label: 'Gorgon the Glutton' },
+            { kind: 'glutton', hp: 16, label: 'Black Bear' },
             { kind: 'weasel', hp: 56 + waveIndex * 2, label: 'Sly Woodland Weasel' },
             { kind: 'spider', hp: 52 + waveIndex * 2, label: 'Canopy Silk Spider' },
           ];
@@ -419,7 +419,7 @@ export function difficulty(level: number): Difficulty {
           return [
             { kind: 'weasel', hp: 60 + waveIndex * 2, label: 'Sly Woodland Weasel' },
             { kind: 'spider', hp: 56 + waveIndex * 2, label: 'Canopy Silk Spider' },
-            { kind: 'glutton', hp: 16, label: 'Gorgon the Glutton' },
+            { kind: 'glutton', hp: 16, label: 'Black Bear' },
           ];
         }
         // Stage 3-5 Gourmet Vulture Boss Finale
@@ -431,7 +431,7 @@ export function difficulty(level: number): Difficulty {
         }
         return [
           { kind: 'vulture', hp: 135 + waveIndex * 5, label: 'Gourmet Vulture' },
-          { kind: 'glutton', hp: 18, label: 'Gorgon the Glutton' },
+          { kind: 'glutton', hp: 18, label: 'Black Bear' },
           { kind: 'spider', hp: 58 + waveIndex * 2, label: 'Canopy Silk Spider' },
         ];
       },
@@ -590,18 +590,93 @@ export const BIRD_CATALOGUE: BirdSpeciesDef[] = [
     rarity: 'Rare',
   },
   {
+    key: 'forest_falcon',
+    name: 'Forest Falcon',
+    role: 'Canopy Raptor',
+    desc: 'Agile rainforest raptor! Hunts baby chicks and shakes loose Golden Tree Beetles worth 150c for the Toucan!',
+    foodDiet: 'Live Feeder Chicks',
+    body: 0x334155,
+    belly: 0xfef3c7,
+    wing: 0x1e293b,
+    beak: 0xf59e0b,
+    gemCost: 90,
+    coinMultiplier: 2.0,
+    behavior: 'carnivore',
+    rarity: 'Rare',
+  },
+  {
+    key: 'mantis',
+    name: 'Orchid Mantis',
+    role: 'Canopy Ambush Insect',
+    desc: 'Giant orchid-petal praying mantis! Snatches feeder chicks with raptorial scythe-arms and drops Orchid Moths (150c)!',
+    foodDiet: 'Live Feeder Chicks',
+    body: 0x4ade80,
+    belly: 0xfef08a,
+    wing: 0x22c55e,
+    beak: 0x15803d,
+    gemCost: 90,
+    coinMultiplier: 2.0,
+    behavior: 'carnivore',
+    rarity: 'Rare',
+  },
+  {
+    key: 'chameleon',
+    name: 'Canopy Chameleon',
+    role: 'Moth Tongue-Snatcher',
+    desc: 'Color-shifting tree chameleon! Snatches Orchid Moths with its long tongue and drops Sun Amber (500c)!',
+    foodDiet: 'Orchid Moths',
+    body: 0x10b981,
+    belly: 0xa7f3d0,
+    wing: 0x059669,
+    beak: 0x047857,
+    gemCost: 110,
+    coinMultiplier: 2.5,
+    behavior: 'gourmet',
+    rarity: 'Rare',
+  },
+  {
+    key: 'horned_frog',
+    name: 'Horned Canopy Frog',
+    role: 'Gulping Amphibian',
+    desc: 'Chunky horned frog that ambushes feeder chicks and spits out Golden Tree Beetles (150c)!',
+    foodDiet: 'Live Feeder Chicks',
+    body: 0x84cc16,
+    belly: 0xfef9c3,
+    wing: 0x4d7c0f,
+    beak: 0x65a30d,
+    gemCost: 90,
+    coinMultiplier: 2.0,
+    behavior: 'carnivore',
+    rarity: 'Rare',
+  },
+  {
+    key: 'tree_monitor',
+    name: 'Emerald Tree Monitor',
+    role: 'Canopy Lizard',
+    desc: 'Sleek emerald monitor lizard! Hunts feeder chicks in the canopy and shakes loose Golden Tree Beetles (150c)!',
+    foodDiet: 'Live Feeder Chicks',
+    body: 0x16a34a,
+    belly: 0xd9f99d,
+    wing: 0x15803d,
+    beak: 0x14532d,
+    gemCost: 95,
+    coinMultiplier: 2.0,
+    behavior: 'carnivore',
+    rarity: 'Rare',
+  },
+  {
     key: 'tree_creeper',
     name: 'Tree Creeper',
-    role: 'Beetle Forager',
-    desc: 'Hops along bark and perches. Crunches baby chicks to drop Golden Tree Beetles worth 150c!',
-    foodDiet: 'Live Feeder Chicks',
+    role: 'Bark Forager',
+    desc: 'Insectivorous bark-creeper that probes tree trunks & branches to flush out Golden Tree Beetles worth 150c!',
+    foodDiet: 'Seeds & Tree Grubs',
     body: 0x6d4c41,
     belly: 0xf5ebe0,
     wing: 0x4e342e,
     beak: 0xd7ccc8,
     gemCost: 90,
     coinMultiplier: 2.0,
-    behavior: 'carnivore',
+    behavior: 'standard',
     rarity: 'Rare',
   },
   {
@@ -876,14 +951,14 @@ export function getDailyEmporiumSlots(dateStr?: string): EmporiumSlotDef[] {
     colorVariant: 'normal',
   };
 
-  // Upgrade Slot (Elixir of Growth) - 20,000 Gems
+  // Upgrade Slot (Golden Birdseed) - 20,000 Gems
   const slotUpgrade: EmporiumSlotDef = {
     id: 'upgrade',
-    name: 'Elixir of Growth',
+    name: 'Golden Birdseed',
     category: 'upgrade',
     cost: 20000,
     icon: 'emporium_potion',
-    desc: 'Ancient alchemical tonic! Instantly matures and boosts every growing bird in your aviary.',
+    desc: 'Premium sanctuary seed blend! Instantly matures every growing bird in your flock.',
     badge: 'UPGRADE',
   };
 

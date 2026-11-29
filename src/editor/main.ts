@@ -4,6 +4,8 @@ import {
   LevelLayoutDef,
   TreeDef,
   BranchDef,
+  FoliageType,
+  NestStyle,
   FreePerchDef,
   LeafClusterDef,
   SceneryItemDef,
@@ -137,9 +139,15 @@ function refreshHierarchy() {
     };
     treeContainer.appendChild(tNode);
 
-    // Branches
-    tree.branches.forEach((b, bIdx) => {
+    // Hierarchical Branch Outliner (Nests Sub-Branches / Forks inside parent branches)
+    const renderedBranches = new Set<number>();
+    const renderBranchNode = (bIdx: number, depth: number) => {
+      if (renderedBranches.has(bIdx)) return;
+      renderedBranches.add(bIdx);
       totalObjs++;
+      const b = tree.branches[bIdx];
+      if (!b) return;
+
       const isBranchSelected =
         scene.selection.type === 'branch' &&
         scene.selection.treeIndex === tIdx &&
@@ -147,8 +155,13 @@ function refreshHierarchy() {
 
       const bNode = document.createElement('div');
       bNode.className = `tree-node tree-node-sub ${isBranchSelected ? 'selected' : ''}`;
+      if (depth > 1) {
+        bNode.style.paddingLeft = `${20 + (depth - 1) * 14}px`;
+      }
+      const isSub = b.parentBranchIndex !== undefined && tree.branches[b.parentBranchIndex] !== undefined;
+      const icon = isSub ? '🌿 Fork' : '🐦 Branch';
       bNode.innerHTML = `
-        <span>🐦 Branch #${bIdx + 1}</span>
+        <span>${icon} #${bIdx + 1}</span>
         <span style="font-size:11px; opacity:0.6;">(${b.x}, ${b.y})</span>
       `;
       bNode.onclick = (e) => {
@@ -167,7 +180,7 @@ function refreshHierarchy() {
         const ny = b.nestY ?? (b.y - 4);
         const nNode = document.createElement('div');
         nNode.className = `tree-node ${isNestSelected ? 'selected' : ''}`;
-        nNode.style.paddingLeft = '38px';
+        nNode.style.paddingLeft = `${34 + (depth - 1) * 14}px`;
         nNode.innerHTML = `
           <span>🪺 Nest Bowl</span>
           <span style="font-size:11px; color:#facc15;">(${nx}, ${ny})</span>
@@ -177,6 +190,26 @@ function refreshHierarchy() {
           scene.select({ type: 'nest', treeIndex: tIdx, branchIndex: bIdx });
         };
         treeContainer.appendChild(nNode);
+      }
+
+      // Recursively render child forks sprouting from this branch
+      tree.branches.forEach((child, childIdx) => {
+        if (child.parentBranchIndex === bIdx && childIdx !== bIdx) {
+          renderBranchNode(childIdx, depth + 1);
+        }
+      });
+    };
+
+    // Render primary branches first
+    tree.branches.forEach((b, bIdx) => {
+      if (b.parentBranchIndex === undefined || b.parentBranchIndex === bIdx || !tree.branches[b.parentBranchIndex]) {
+        renderBranchNode(bIdx, 1);
+      }
+    });
+    // In case of any orphan branches
+    tree.branches.forEach((_b, bIdx) => {
+      if (!renderedBranches.has(bIdx)) {
+        renderBranchNode(bIdx, 1);
       }
     });
   });
@@ -344,6 +377,45 @@ function renderInspector() {
           <input type="range" id="rng-tree-topy" min="120" max="480" value="${tree.topY ?? (tree.style === 'birch' ? 260 : 300)}" />
           <input type="number" id="inp-tree-topy" min="120" max="480" value="${tree.topY ?? (tree.style === 'birch' ? 260 : 300)}" style="width:70px;" />
         </div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>TRUNK LEAN (CROWN DRIFT)</span> <span id="val-trunk-lean">${tree.trunkLean ?? 0}px</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-trunk-lean" min="-100" max="100" value="${tree.trunkLean ?? 0}" />
+          <input type="number" id="inp-trunk-lean" min="-100" max="100" value="${tree.trunkLean ?? 0}" style="width:70px;" />
+        </div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>TRUNK BEND / BOWING</span> <span id="val-trunk-curve">${tree.trunkCurve ?? 0}px</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-trunk-curve" min="-80" max="80" value="${tree.trunkCurve ?? 0}" />
+          <input type="number" id="inp-trunk-curve" min="-80" max="80" value="${tree.trunkCurve ?? 0}" style="width:70px;" />
+        </div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>TRUNK GIRTH / WIDTH</span> <span id="val-trunk-width">${(tree.trunkWidth ?? 1.0).toFixed(2)}x</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-trunk-width" min="50" max="250" value="${Math.round((tree.trunkWidth ?? 1.0) * 100)}" />
+          <input type="number" id="inp-trunk-width" min="0.5" max="2.5" step="0.05" value="${tree.trunkWidth ?? 1.0}" style="width:70px;" />
+        </div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>ROOT BUTTRESS FLARE</span> <span id="val-root-flare">${(tree.rootFlare ?? 1.0).toFixed(2)}x</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-root-flare" min="50" max="300" value="${Math.round((tree.rootFlare ?? 1.0) * 100)}" />
+          <input type="number" id="inp-root-flare" min="0.5" max="3.0" step="0.05" value="${tree.rootFlare ?? 1.0}" style="width:70px;" />
+        </div>
+      </div>
+
+      <div class="prop-group">
+        <label class="checkbox-label">
+          <input type="checkbox" id="chk-fork-trunk" ${tree.forkTrunk ? 'checked' : ''} />
+          <span>🔱 Split Fork Trunk (Y-Tree)</span>
+        </label>
       </div>
 
       <div class="prop-group">
@@ -549,6 +621,86 @@ function renderInspector() {
     rngDens.oninput = () => updateDens(parseInt(rngDens.value, 10) / 100);
     inpDens.onchange = () => updateDens(parseFloat(inpDens.value));
 
+    // Trunk Lean
+    const rngLean = document.getElementById('rng-trunk-lean') as HTMLInputElement;
+    const inpLean = document.getElementById('inp-trunk-lean') as HTMLInputElement;
+    const valLean = document.getElementById('val-trunk-lean') as HTMLElement;
+    const updateLean = (lVal: number) => {
+      tree.trunkLean = lVal;
+      valLean.innerText = `${lVal}px`;
+      inpLean.value = String(lVal);
+      rngLean.value = String(lVal);
+      scene.renderTrees();
+      scene.buildGizmos();
+      scene.updateGizmoVisuals();
+    };
+    if (rngLean && inpLean) {
+      rngLean.oninput = () => updateLean(parseInt(rngLean.value, 10));
+      inpLean.onchange = () => updateLean(parseInt(inpLean.value, 10));
+    }
+
+    // Trunk Curve
+    const rngCurve = document.getElementById('rng-trunk-curve') as HTMLInputElement;
+    const inpCurve = document.getElementById('inp-trunk-curve') as HTMLInputElement;
+    const valCurve = document.getElementById('val-trunk-curve') as HTMLElement;
+    const updateTrunkCurve = (cVal: number) => {
+      tree.trunkCurve = cVal;
+      valCurve.innerText = `${cVal}px`;
+      inpCurve.value = String(cVal);
+      rngCurve.value = String(cVal);
+      scene.renderTrees();
+      scene.buildGizmos();
+      scene.updateGizmoVisuals();
+    };
+    if (rngCurve && inpCurve) {
+      rngCurve.oninput = () => updateTrunkCurve(parseInt(rngCurve.value, 10));
+      inpCurve.onchange = () => updateTrunkCurve(parseInt(inpCurve.value, 10));
+    }
+
+    // Trunk Width
+    const rngTWidth = document.getElementById('rng-trunk-width') as HTMLInputElement;
+    const inpTWidth = document.getElementById('inp-trunk-width') as HTMLInputElement;
+    const valTWidth = document.getElementById('val-trunk-width') as HTMLElement;
+    const updateTWidth = (wVal: number) => {
+      tree.trunkWidth = wVal;
+      valTWidth.innerText = `${wVal.toFixed(2)}x`;
+      inpTWidth.value = String(wVal);
+      rngTWidth.value = String(Math.round(wVal * 100));
+      scene.renderTrees();
+      scene.updateGizmoVisuals();
+    };
+    if (rngTWidth && inpTWidth) {
+      rngTWidth.oninput = () => updateTWidth(parseInt(rngTWidth.value, 10) / 100);
+      inpTWidth.onchange = () => updateTWidth(parseFloat(inpTWidth.value));
+    }
+
+    // Root Flare
+    const rngFlare = document.getElementById('rng-root-flare') as HTMLInputElement;
+    const inpFlare = document.getElementById('inp-root-flare') as HTMLInputElement;
+    const valFlare = document.getElementById('val-root-flare') as HTMLElement;
+    const updateFlare = (fVal: number) => {
+      tree.rootFlare = fVal;
+      valFlare.innerText = `${fVal.toFixed(2)}x`;
+      inpFlare.value = String(fVal);
+      rngFlare.value = String(Math.round(fVal * 100));
+      scene.renderTrees();
+      scene.updateGizmoVisuals();
+    };
+    if (rngFlare && inpFlare) {
+      rngFlare.oninput = () => updateFlare(parseInt(rngFlare.value, 10) / 100);
+      inpFlare.onchange = () => updateFlare(parseFloat(inpFlare.value));
+    }
+
+    // Fork Trunk
+    const chkForkTrunk = document.getElementById('chk-fork-trunk') as HTMLInputElement;
+    if (chkForkTrunk) {
+      chkForkTrunk.onchange = () => {
+        tree.forkTrunk = chkForkTrunk.checked;
+        scene.renderTrees();
+        scene.updateGizmoVisuals();
+      };
+    }
+
     document.getElementById('btn-tree-add-branch')!.onclick = () => {
       addBranchToTree(treeIndex);
     };
@@ -573,9 +725,35 @@ function renderInspector() {
   ) {
     const tree = scene.layout.trees[treeIndex];
     const b = tree.branches[branchIndex];
-    badge.innerText = `Branch #${branchIndex + 1} (${b.nest ? 'Nest' : 'Perch'})`;
+    const isSub = b.parentBranchIndex !== undefined && tree.branches[b.parentBranchIndex] !== undefined;
+    badge.innerText = isSub
+      ? `Fork Sub-Branch #${branchIndex + 1}`
+      : `Branch #${branchIndex + 1} (${b.nest ? 'Nest' : 'Perch'})`;
 
     body.innerHTML = `
+      <div class="prop-group" style="gap:10px;">
+        <button id="btn-branch-add-fork" class="btn btn-primary" style="justify-content:center; background:linear-gradient(135deg, #059669, #0d9488);">
+          🌿 Add Sub-Branch / Fork to This Branch
+        </button>
+      </div>
+
+      ${
+        isSub
+          ? `
+          <div class="prop-group" style="background:#0f172a; padding:10px; border-radius:8px; border:1px solid #14b8a6;">
+            <div style="font-size:11px; font-weight:700; color:#2dd4bf; margin-bottom:6px;">
+              🌿 ATTACHED AS FORK OF BRANCH #${b.parentBranchIndex! + 1}
+            </div>
+            <div class="prop-label"><span>ATTACHMENT POSITION (SOCKET)</span> <span id="val-b-tsocket">${Math.round((b.tSocket ?? 0.6) * 100)}%</span></div>
+            <input type="range" id="rng-b-tsocket" min="10" max="90" value="${Math.round((b.tSocket ?? 0.6) * 100)}" />
+            <button id="btn-detach-branch" class="btn btn-secondary" style="justify-content:center; font-size:11px; margin-top:6px;">
+              🔗 Detach (Convert to Primary Branch)
+            </button>
+          </div>
+          `
+          : ''
+      }
+
       <div class="prop-group">
         <div class="prop-label"><span>PERCH POSITION (BIRD REST)</span></div>
         <div class="prop-row">
@@ -589,16 +767,28 @@ function renderInspector() {
       </div>
 
       <div class="prop-group">
-        <div class="prop-label"><span>TRUNK ATTACHMENT SOCKET</span></div>
+        <div class="prop-label"><span>BRANCH ARCH / CURVATURE</span> <span id="val-b-curve">${(b.curve ?? 0) > 0 ? `+${b.curve}px (Arch)` : (b.curve ?? 0) < 0 ? `${b.curve}px (Droop)` : '0px (Straight)'}</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-b-curve" min="-60" max="60" value="${b.curve ?? 0}" />
+          <input type="number" id="inp-b-curve" min="-60" max="60" value="${b.curve ?? 0}" style="width:70px;" />
+        </div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>ATTACHMENT SOCKET</span></div>
         <div class="prop-row">
           <label style="font-size:12px; width:16px;">X:</label>
-          <input type="number" id="inp-from-x" value="${b.from[0]}" />
+          <input type="number" id="inp-from-x" value="${b.from[0]}" ${isSub ? 'disabled' : ''} />
           <label style="font-size:12px; width:16px;">Y:</label>
-          <input type="number" id="inp-from-y" value="${b.from[1]}" min="220" max="620" />
+          <input type="number" id="inp-from-y" value="${b.from[1]}" min="220" max="620" ${isSub ? 'disabled' : ''} />
         </div>
-        <button id="btn-snap-trunk" class="btn btn-primary" style="justify-content:center; margin-top:4px;">
-          🔗 Snap Socket to Trunk Contour
-        </button>
+        ${
+          !isSub
+            ? `<button id="btn-snap-trunk" class="btn btn-primary" style="justify-content:center; margin-top:4px;">
+                🔗 Snap Socket to Trunk Contour
+              </button>`
+            : ''
+        }
       </div>
 
       <div class="prop-group">
@@ -611,6 +801,48 @@ function renderInspector() {
         </div>
       </div>
 
+      <div class="prop-group">
+        <div class="prop-label"><span>3D X-Z AXIS ANGLE (Z-REACH)</span> <span id="val-b-depth">${(b.depth ?? 0.5).toFixed(2)}</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-b-depth" min="-120" max="120" value="${Math.round((b.depth ?? 0.5) * 100)}" />
+          <input type="number" id="inp-b-depth" min="-1.2" max="1.2" step="0.05" value="${b.depth ?? 0.5}" style="width:70px;" />
+        </div>
+        <div style="display:flex; gap:4px; margin-top:4px;">
+          <button type="button" class="btn btn-secondary btn-xz-preset" data-z="-0.75" style="flex:1; padding:3px 4px; font-size:10px; justify-content:center;">↖ Back</button>
+          <button type="button" class="btn btn-secondary btn-xz-preset" data-z="0.0" style="flex:1; padding:3px 4px; font-size:10px; justify-content:center;">↔ Side</button>
+          <button type="button" class="btn btn-secondary btn-xz-preset" data-z="0.55" style="flex:1; padding:3px 4px; font-size:10px; justify-content:center;">↙ Angled</button>
+          <button type="button" class="btn btn-secondary btn-xz-preset" data-z="0.95" style="flex:1; padding:3px 4px; font-size:10px; justify-content:center;">⬇ Front</button>
+        </div>
+        <div style="font-size:10px; color:#64748b; margin-top:2px;">Controls 3D X-Z branch angle (birds & animals turn parallel to this 3D direction!)</div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>SECONDARY OFFSHOOT TWIGS</span> <span id="val-b-subcount">${b.subBranchCount ?? 2} twigs</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-b-subcount" min="0" max="4" step="1" value="${b.subBranchCount ?? 2}" />
+        </div>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>FOLIAGE STYLE</span></div>
+        <select id="sel-b-foliage" class="select-input" style="width:100%;">
+          <option value="default" ${(!b.foliageType || b.foliageType === 'default') ? 'selected' : ''}>🌲 Default (${tree.style.toUpperCase()})</option>
+          <option value="leaves" ${b.foliageType === 'leaves' ? 'selected' : ''}>🍃 Lush Oak Leaves</option>
+          <option value="blossoms" ${b.foliageType === 'blossoms' ? 'selected' : ''}>🌸 Cherry Blossoms</option>
+          <option value="pine_needles" ${b.foliageType === 'pine_needles' ? 'selected' : ''}>🌲 Evergreen Pine Needles</option>
+          <option value="moss_vines" ${b.foliageType === 'moss_vines' ? 'selected' : ''}>🌿 Rainforest Moss & Vines</option>
+          <option value="none" ${b.foliageType === 'none' ? 'selected' : ''}>🪵 Bare Wood (No Foliage)</option>
+        </select>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>FOLIAGE CLUSTER SCALE</span> <span id="val-b-foliage-scale">${(b.foliageScale ?? 1.0).toFixed(2)}x</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-b-foliage-scale" min="40" max="220" value="${Math.round((b.foliageScale ?? 1.0) * 100)}" />
+          <input type="number" id="inp-b-foliage-scale" min="0.4" max="2.2" step="0.05" value="${b.foliageScale ?? 1.0}" style="width:70px;" />
+        </div>
+      </div>
+
       <div class="prop-group" style="gap:12px;">
         <label class="checkbox-label">
           <input type="checkbox" id="chk-nest" ${b.nest ? 'checked' : ''} />
@@ -618,14 +850,25 @@ function renderInspector() {
         </label>
         ${
           b.nest
-            ? `<button id="btn-goto-nest" class="btn btn-secondary" style="justify-content:center; font-size:12px; margin-top:-4px;">
+            ? `
+            <div style="display:flex; flex-direction:column; gap:6px; background:#0f172a; padding:8px; border-radius:6px; border:1px solid #334155;">
+              <div class="prop-label"><span>3D NEST STYLE</span></div>
+              <select id="sel-b-nest-style" class="select-input" style="width:100%;">
+                <option value="twig_cup" ${(!b.nestStyle || b.nestStyle === 'twig_cup') ? 'selected' : ''}>🪺 Woodland Twig Cup</option>
+                <option value="moss_cradle" ${b.nestStyle === 'moss_cradle' ? 'selected' : ''}>🌿 Forest Moss Cradle</option>
+                <option value="blossom_bowl" ${b.nestStyle === 'blossom_bowl' ? 'selected' : ''}>🌸 Sakura Blossom Bowl</option>
+                <option value="woven_basket" ${b.nestStyle === 'woven_basket' ? 'selected' : ''}>🧺 Golden Woven Basket</option>
+                <option value="bark_hollow" ${b.nestStyle === 'bark_hollow' ? 'selected' : ''}>🪵 Deep Bark Hollow</option>
+              </select>
+              <button id="btn-goto-nest" class="btn btn-secondary" style="justify-content:center; font-size:12px;">
                 🪺 Edit Nest Position (${b.nestX ?? b.x}, ${b.nestY ?? b.y - 4})
-              </button>`
+              </button>
+            </div>`
             : ''
         }
         <label class="checkbox-label">
           <input type="checkbox" id="chk-leaves" ${b.leaves !== false ? 'checked' : ''} />
-          <span>🍃 Lush Foliage & Leaves</span>
+          <span>🍃 Foliage Clusters Enabled</span>
         </label>
         <label class="checkbox-label">
           <input type="checkbox" id="chk-birch" ${b.isBirch ? 'checked' : ''} />
@@ -660,6 +903,132 @@ function renderInspector() {
     rngBX.oninput = () => { inpBX.value = rngBX.value; updatePerch(); };
     rngBY.oninput = () => { inpBY.value = rngBY.value; updatePerch(); };
 
+    // Sub-Branch Fork Button
+    const btnAddFork = document.getElementById('btn-branch-add-fork');
+    if (btnAddFork) {
+      btnAddFork.onclick = () => {
+        addSubBranchToBranch(treeIndex, branchIndex);
+      };
+    }
+
+    // Attachment socket slider if sub-branch
+    const rngTSocket = document.getElementById('rng-b-tsocket') as HTMLInputElement;
+    const valTSocket = document.getElementById('val-b-tsocket') as HTMLElement;
+    if (rngTSocket && valTSocket) {
+      rngTSocket.oninput = () => {
+        const val = parseInt(rngTSocket.value, 10);
+        b.tSocket = val / 100;
+        valTSocket.innerText = `${val}%`;
+        scene.renderTrees();
+        scene.buildGizmos();
+        scene.updateGizmoVisuals();
+      };
+    }
+
+    // Detach branch button
+    const btnDetach = document.getElementById('btn-detach-branch');
+    if (btnDetach) {
+      btnDetach.onclick = () => {
+        delete b.parentBranchIndex;
+        delete b.tSocket;
+        renderInspector();
+        refreshHierarchy();
+        scene.renderTrees();
+        scene.buildGizmos();
+        scene.updateGizmoVisuals();
+        showToast('🔗 Branch detached into an independent primary branch!');
+      };
+    }
+
+    // Curvature Arch / Droop
+    const rngBCurve = document.getElementById('rng-b-curve') as HTMLInputElement;
+    const inpBCurve = document.getElementById('inp-b-curve') as HTMLInputElement;
+    const valBCurve = document.getElementById('val-b-curve') as HTMLElement;
+    const updateBCurve = (cVal: number) => {
+      b.curve = cVal;
+      valBCurve.innerText = cVal > 0 ? `+${cVal}px (Arch)` : cVal < 0 ? `${cVal}px (Droop)` : '0px (Straight)';
+      inpBCurve.value = String(cVal);
+      rngBCurve.value = String(cVal);
+      scene.renderTrees();
+      scene.buildGizmos();
+      scene.updateGizmoVisuals();
+    };
+    if (rngBCurve && inpBCurve) {
+      rngBCurve.oninput = () => updateBCurve(parseInt(rngBCurve.value, 10));
+      inpBCurve.onchange = () => updateBCurve(parseInt(inpBCurve.value, 10));
+    }
+
+    // 3D Depth Layer
+    const rngBDepth = document.getElementById('rng-b-depth') as HTMLInputElement;
+    const inpBDepth = document.getElementById('inp-b-depth') as HTMLInputElement;
+    const valBDepth = document.getElementById('val-b-depth') as HTMLElement;
+    const updateBDepth = (dVal: number) => {
+      b.depth = dVal;
+      valBDepth.innerText = dVal.toFixed(2);
+      inpBDepth.value = String(dVal);
+      rngBDepth.value = String(Math.round(dVal * 100));
+      scene.renderTrees();
+      scene.updateGizmoVisuals();
+    };
+    if (rngBDepth && inpBDepth) {
+      rngBDepth.oninput = () => updateBDepth(parseInt(rngBDepth.value, 10) / 100);
+      inpBDepth.onchange = () => updateBDepth(parseFloat(inpBDepth.value));
+    }
+    document.querySelectorAll('.btn-xz-preset').forEach((btn) => {
+      (btn as HTMLButtonElement).onclick = () => {
+        const zVal = parseFloat((btn as HTMLElement).dataset.z || '0.5');
+        updateBDepth(zVal);
+      };
+    });
+
+    // Sub-branch offshoot twigs count
+    const rngSubCount = document.getElementById('rng-b-subcount') as HTMLInputElement;
+    const valSubCount = document.getElementById('val-b-subcount') as HTMLElement;
+    if (rngSubCount && valSubCount) {
+      rngSubCount.oninput = () => {
+        const cnt = parseInt(rngSubCount.value, 10);
+        b.subBranchCount = cnt;
+        valSubCount.innerText = `${cnt} twigs`;
+        scene.renderTrees();
+      };
+    }
+
+    // Branch Nest Style selector
+    const selBNestStyle = document.getElementById('sel-b-nest-style') as HTMLSelectElement;
+    if (selBNestStyle) {
+      selBNestStyle.onchange = () => {
+        b.nestStyle = selBNestStyle.value as NestStyle;
+        scene.renderTrees();
+      };
+    }
+
+    // Foliage Style
+    const selFoliage = document.getElementById('sel-b-foliage') as HTMLSelectElement;
+    if (selFoliage) {
+      selFoliage.onchange = () => {
+        b.foliageType = selFoliage.value as FoliageType;
+        scene.renderTrees();
+        scene.updateGizmoVisuals();
+      };
+    }
+
+    // Foliage Scale
+    const rngFScale = document.getElementById('rng-b-foliage-scale') as HTMLInputElement;
+    const inpFScale = document.getElementById('inp-b-foliage-scale') as HTMLInputElement;
+    const valFScale = document.getElementById('val-b-foliage-scale') as HTMLElement;
+    const updateFScale = (sVal: number) => {
+      b.foliageScale = sVal;
+      valFScale.innerText = `${sVal.toFixed(2)}x`;
+      inpFScale.value = String(sVal);
+      rngFScale.value = String(Math.round(sVal * 100));
+      scene.renderTrees();
+      scene.updateGizmoVisuals();
+    };
+    if (rngFScale && inpFScale) {
+      rngFScale.oninput = () => updateFScale(parseInt(rngFScale.value, 10) / 100);
+      inpFScale.onchange = () => updateFScale(parseFloat(inpFScale.value));
+    }
+
     const inpFromX = document.getElementById('inp-from-x') as HTMLInputElement;
     const inpFromY = document.getElementById('inp-from-y') as HTMLInputElement;
 
@@ -671,15 +1040,18 @@ function renderInspector() {
       scene.updateGizmoVisuals();
     };
 
-    inpFromX.onchange = updateFrom;
-    inpFromY.onchange = updateFrom;
-
-    // Snap to Trunk button!
-    document.getElementById('btn-snap-trunk')!.onclick = () => {
-      scene.snapBranchToTrunk(treeIndex, branchIndex);
-      inpFromX.value = String(b.from[0]);
-      showToast('🔗 Snapped branch flush to trunk contour!');
-    };
+    if (!isSub) {
+      inpFromX.onchange = updateFrom;
+      inpFromY.onchange = updateFrom;
+      const btnSnap = document.getElementById('btn-snap-trunk');
+      if (btnSnap) {
+        btnSnap.onclick = () => {
+          scene.snapBranchToTrunk(treeIndex, branchIndex);
+          inpFromX.value = String(b.from[0]);
+          showToast('🔗 Snapped branch flush to trunk contour!');
+        };
+      }
+    }
 
     // Thickness
     const inpStartW = document.getElementById('inp-start-w') as HTMLInputElement;
@@ -762,6 +1134,25 @@ function renderInspector() {
       </div>
 
       <div class="prop-group">
+        <div class="prop-label"><span>3D NEST STYLE (APPEARANCE)</span></div>
+        <select id="sel-nest-style" class="select-input" style="width:100%;">
+          <option value="twig_cup" ${(!b.nestStyle || b.nestStyle === 'twig_cup') ? 'selected' : ''}>🪺 Woodland Twig Cup</option>
+          <option value="moss_cradle" ${b.nestStyle === 'moss_cradle' ? 'selected' : ''}>🌿 Forest Moss Cradle</option>
+          <option value="blossom_bowl" ${b.nestStyle === 'blossom_bowl' ? 'selected' : ''}>🌸 Sakura Blossom Bowl</option>
+          <option value="woven_basket" ${b.nestStyle === 'woven_basket' ? 'selected' : ''}>🧺 Golden Woven Basket</option>
+          <option value="bark_hollow" ${b.nestStyle === 'bark_hollow' ? 'selected' : ''}>🪵 Deep Bark Hollow</option>
+        </select>
+      </div>
+
+      <div class="prop-group">
+        <div class="prop-label"><span>3D NEST SIZE (SCALE)</span> <span id="val-nest-scale">${(b.nestScale ?? 1.0).toFixed(2)}x</span></div>
+        <div class="prop-row">
+          <input type="range" id="rng-nest-scale" min="60" max="150" value="${Math.round((b.nestScale ?? 1.0) * 100)}" />
+          <input type="number" id="inp-nest-scale" min="0.6" max="1.5" step="0.05" value="${b.nestScale ?? 1.0}" style="width:70px;" />
+        </div>
+      </div>
+
+      <div class="prop-group">
         <div class="prop-label"><span>QUICK PLACEMENT PRESETS</span></div>
         <div style="display:flex; flex-direction:column; gap:6px;">
           <button id="btn-nest-tip" class="btn btn-secondary" style="justify-content:center; font-size:12px;">📍 Branch Tip</button>
@@ -798,6 +1189,29 @@ function renderInspector() {
     rngNX.oninput = () => setNestPos(parseInt(rngNX.value, 10), b.nestY ?? (b.y - 4));
     inpNY.onchange = () => setNestPos(b.nestX ?? b.x, parseInt(inpNY.value, 10));
     rngNY.oninput = () => setNestPos(b.nestX ?? b.x, parseInt(rngNY.value, 10));
+
+    const selNestStyle = document.getElementById('sel-nest-style') as HTMLSelectElement;
+    if (selNestStyle) {
+      selNestStyle.onchange = () => {
+        b.nestStyle = selNestStyle.value as NestStyle;
+        scene.renderTrees();
+      };
+    }
+
+    const rngNestScale = document.getElementById('rng-nest-scale') as HTMLInputElement;
+    const inpNestScale = document.getElementById('inp-nest-scale') as HTMLInputElement;
+    const valNestScale = document.getElementById('val-nest-scale') as HTMLElement;
+    const updateNestScale = (sVal: number) => {
+      b.nestScale = sVal;
+      if (valNestScale) valNestScale.innerText = `${sVal.toFixed(2)}x`;
+      if (inpNestScale) inpNestScale.value = String(sVal);
+      if (rngNestScale) rngNestScale.value = String(Math.round(sVal * 100));
+      scene.renderTrees();
+    };
+    if (rngNestScale && inpNestScale) {
+      rngNestScale.oninput = () => updateNestScale(parseInt(rngNestScale.value, 10) / 100);
+      inpNestScale.onchange = () => updateNestScale(parseFloat(inpNestScale.value));
+    }
 
     document.getElementById('btn-nest-tip')!.onclick = () => setNestPos(b.x, b.y - 4);
     document.getElementById('btn-nest-mid')!.onclick = () => {
@@ -1173,6 +1587,8 @@ function addBranchToTree(treeIndex: number) {
     startW: 32,
     endW: 15,
     isBirch: tree.style === 'birch',
+    curve: 0,
+    leaves: true,
   };
 
   tree.branches.push(newB);
@@ -1181,6 +1597,53 @@ function addBranchToTree(treeIndex: number) {
   scene.select({ type: 'branch', treeIndex, branchIndex: tree.branches.length - 1 });
   scene.snapBranchToTrunk(treeIndex, tree.branches.length - 1);
   showToast('🌿 Added new branch & snapped to trunk!');
+}
+
+function addSubBranchToBranch(treeIndex: number, parentBranchIndex: number) {
+  const tree = scene.layout.trees[treeIndex];
+  if (!tree) return;
+  const parent = tree.branches[parentBranchIndex];
+  if (!parent) return;
+
+  const dx = parent.x - parent.from[0];
+  const dy = (parent.y + 8) - parent.from[1];
+  const len = Math.hypot(dx, dy) || 1;
+  const pCurve = parent.curve ?? 0;
+  const pMidX = (parent.from[0] + parent.x) / 2 - (dy / len) * pCurve;
+  const pMidY = (parent.from[1] + parent.y + 8) / 2 - 12 + (dx / len) * pCurve;
+
+  const tSocket = 0.55;
+  const inv = 1 - tSocket;
+  const sockX = Math.round(inv * inv * parent.from[0] + 2 * inv * tSocket * pMidX + tSocket * tSocket * parent.x);
+  const sockY = Math.round(inv * inv * parent.from[1] + 2 * inv * tSocket * pMidY + tSocket * tSocket * (parent.y + 8));
+
+  const forkLen = 85;
+  const sign = tree.branches.length % 2 === 0 ? 1 : -1;
+  const forkX = Math.round(sockX + (dx / len) * forkLen * 0.7 - (dy / len) * forkLen * 0.55 * sign);
+  const forkY = Math.round(sockY + (dy / len) * forkLen * 0.7 + (dx / len) * forkLen * 0.55 * sign - 18);
+
+  const newB: BranchDef = {
+    x: Phaser.Math.Clamp(forkX, 40, 1240),
+    y: Phaser.Math.Clamp(forkY, 140, 580),
+    nest: false,
+    from: [sockX, sockY],
+    startW: Math.max(16, Math.round(parent.startW * 0.68)),
+    endW: Math.max(10, Math.round(parent.endW * 0.75)),
+    parentBranchIndex,
+    tSocket,
+    curve: 0,
+    leaves: true,
+    isBirch: parent.isBirch || tree.style === 'birch',
+    foliageType: parent.foliageType ?? 'default',
+  };
+
+  tree.branches.push(newB);
+  scene.renderTrees();
+  scene.buildGizmos();
+  scene.updateGizmoVisuals();
+  refreshHierarchy();
+  scene.select({ type: 'branch', treeIndex, branchIndex: tree.branches.length - 1 });
+  showToast(`🌿 Added fork sub-branch sprouting from Branch #${parentBranchIndex + 1}!`);
 }
 
 // ---------------------------------------------------------------------------

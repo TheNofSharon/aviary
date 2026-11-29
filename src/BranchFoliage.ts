@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { BranchDef, TreeDef } from './LevelDesignData';
+import { BranchDef, FoliageType, TreeDef } from './LevelDesignData';
 
 export interface LeafPalette {
   back: number;
@@ -10,7 +10,47 @@ export interface LeafPalette {
   stem: number;
 }
 
-export function getLeafPalette(style: string, isBirch?: boolean): LeafPalette {
+export function getLeafPalette(style: string, isBirch?: boolean, foliageType?: FoliageType): LeafPalette {
+  if (foliageType === 'blossoms') {
+    return {
+      back: 0x9d174d,
+      mid: 0xdb2777,
+      fore: 0xf472b6,
+      highlight: 0xfbcfe8,
+      accent: 0xffffff,
+      stem: 0x4a2522,
+    };
+  }
+  if (foliageType === 'pine_needles') {
+    return {
+      back: 0x064e3b,
+      mid: 0x14532d,
+      fore: 0x166534,
+      highlight: 0x22c55e,
+      accent: 0x86efac,
+      stem: 0x221a14,
+    };
+  }
+  if (foliageType === 'moss_vines') {
+    return {
+      back: 0x064e3b,
+      mid: 0x047857,
+      fore: 0x059669,
+      highlight: 0x10b981,
+      accent: 0x34d399,
+      stem: 0x141a0b,
+    };
+  }
+  if (foliageType === 'leaves') {
+    return {
+      back: 0x1b4332,
+      mid: 0x2d6a4f,
+      fore: 0x40916c,
+      highlight: 0x52b788,
+      accent: 0x95d5b2,
+      stem: 0x2b1507,
+    };
+  }
   if (isBirch || style === 'birch') {
     return {
       back: 0x365314,
@@ -98,18 +138,29 @@ export function drawBranchLeaves(
   fgGfx: Phaser.GameObjects.Graphics,
   branchIndex = 0
 ) {
-  // If explicitly toggled off, skip
-  if (def.leaves === false) return;
+  // If explicitly toggled off or foliageType is none, skip
+  if (def.leaves === false || def.foliageType === 'none') return;
+
+  const fType = def.foliageType;
+  const effStyle = fType === 'blossoms' ? 'sakura' :
+                   fType === 'pine_needles' ? 'pine' :
+                   fType === 'moss_vines' ? 'mangrove' :
+                   fType === 'leaves' ? 'oak' : treeStyle;
+  const fScale = def.foliageScale ?? 1.0;
 
   const { x: x1, y: y1Target, from, isBirch } = def;
   const x0 = from[0];
   const y0 = from[1];
   const y1 = y1Target + 8;
-  const midX = (x0 + x1) / 2;
-  const midY = (y0 + y1) / 2 - 12;
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.hypot(dx, dy) || 1;
+  const cOff = def.curve ?? 0;
+  const midX = (x0 + x1) / 2 - (dy / len) * cOff;
+  const midY = (y0 + y1) / 2 - 12 + (dx / len) * cOff;
 
   const dirX = x1 >= x0 ? 1 : -1;
-  const pal = getLeafPalette(treeStyle, isBirch);
+  const pal = getLeafPalette(effStyle, isBirch, fType);
 
   // Pseudo-random deterministic offsets based on coordinates and index
   const hash = Math.sin(x1 * 12.9898 + y1 * 78.233 + branchIndex * 37.1) * 43758.5453;
@@ -121,31 +172,33 @@ export function drawBranchLeaves(
   // ---------------------------------------------------------------------------
   // 1. BACKGROUND CANOPY CLUSTERS (Volume behind the branch & tip)
   // ---------------------------------------------------------------------------
-  if (treeStyle === 'pine') {
+  if (effStyle === 'pine') {
     // Pine: Fan of evergreen needle tufts
     const drawPineTuft = (cx: number, cy: number, scale = 1.0) => {
+      const s = scale * fScale;
       canopyGfx.fillStyle(pal.back, 0.95);
-      canopyGfx.fillEllipse(cx, cy + 3, 34 * scale, 18 * scale);
+      canopyGfx.fillEllipse(cx, cy + 3, 34 * s, 18 * s);
       canopyGfx.fillStyle(pal.mid, 0.95);
-      canopyGfx.fillEllipse(cx + dirX * 3, cy, 28 * scale, 14 * scale);
+      canopyGfx.fillEllipse(cx + dirX * 3, cy, 28 * s, 14 * s);
       canopyGfx.fillStyle(pal.fore, 0.9);
-      canopyGfx.fillEllipse(cx + dirX * 6, cy - 2, 20 * scale, 10 * scale);
+      canopyGfx.fillEllipse(cx + dirX * 6, cy - 2, 20 * s, 10 * s);
     };
 
     drawPineTuft(x1 + dirX * 18, y1 - 4, 1.15);
     drawPineTuft(x1 + dirX * 34, y1 - 2, 0.9);
     drawPineTuft(midX + dirX * 6, midY - 6, 0.85);
-  } else if (treeStyle === 'sakura') {
+  } else if (effStyle === 'sakura') {
     // Sakura: Fluffy cherry blossom petal clouds
     const drawBlossomPuff = (cx: number, cy: number, r: number) => {
+      const rad = r * fScale;
       canopyGfx.fillStyle(pal.back, 0.85);
-      canopyGfx.fillCircle(cx, cy + 3, r * 1.05);
+      canopyGfx.fillCircle(cx, cy + 3, rad * 1.05);
       canopyGfx.fillStyle(pal.mid, 0.9);
-      canopyGfx.fillCircle(cx, cy, r);
+      canopyGfx.fillCircle(cx, cy, rad);
       canopyGfx.fillStyle(pal.fore, 0.95);
-      canopyGfx.fillCircle(cx + dirX * 2, cy - 2, r * 0.78);
+      canopyGfx.fillCircle(cx + dirX * 2, cy - 2, rad * 0.78);
       canopyGfx.fillStyle(pal.highlight, 0.98);
-      canopyGfx.fillCircle(cx + dirX * 3, cy - 4, r * 0.52);
+      canopyGfx.fillCircle(cx + dirX * 3, cy - 4, rad * 0.52);
     };
 
     drawBlossomPuff(x1 + dirX * 16, y1 - 10, 22);
@@ -155,14 +208,16 @@ export function drawBranchLeaves(
   } else {
     // Oak / Birch / Mangrove / Kapok / Basalt: Rounded organic foliage puffs
     const drawLeafPuff = (cx: number, cy: number, rx: number, ry: number) => {
+      const rxS = rx * fScale;
+      const ryS = ry * fScale;
       canopyGfx.fillStyle(pal.back, 0.9);
-      canopyGfx.fillEllipse(cx, cy + 4, rx * 2.1, ry * 2.1);
+      canopyGfx.fillEllipse(cx, cy + 4, rxS * 2.1, ryS * 2.1);
       canopyGfx.fillStyle(pal.mid, 0.95);
-      canopyGfx.fillEllipse(cx, cy, rx * 1.9, ry * 1.8);
+      canopyGfx.fillEllipse(cx, cy, rxS * 1.9, ryS * 1.8);
       canopyGfx.fillStyle(pal.fore, 0.95);
-      canopyGfx.fillEllipse(cx + dirX * 3, cy - 3, rx * 1.4, ry * 1.3);
+      canopyGfx.fillEllipse(cx + dirX * 3, cy - 3, rxS * 1.4, ryS * 1.3);
       canopyGfx.fillStyle(pal.highlight, 0.85);
-      canopyGfx.fillEllipse(cx + dirX * 4, cy - 5, rx * 0.9, ry * 0.8);
+      canopyGfx.fillEllipse(cx + dirX * 4, cy - 5, rxS * 0.9, ryS * 0.8);
     };
 
     // Major cluster billowing past the branch tip

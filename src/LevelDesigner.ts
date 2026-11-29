@@ -8,6 +8,8 @@ import {
   saveLevelLayout,
   resetLevelLayout,
   TreeStyle,
+  FoliageType,
+  NestStyle,
   getTrunkEdgeAtY,
 } from './LevelDesignData';
 import { AviaryScene } from './AviaryScene';
@@ -21,6 +23,7 @@ export class LevelDesigner {
   private gizmoContainer?: Phaser.GameObjects.Container;
   private selectedSceneryId?: string;
   private selectedTreeIndex = 0;
+  private selectedBranch: { tIdx: number; bIdx: number } | null = null;
   private sceneryPickerOpen = false;
   private sceneryPickerContainer?: Phaser.GameObjects.Container;
 
@@ -525,17 +528,12 @@ export class LevelDesigner {
           if (dragged) this.buildGizmos();
         });
 
-        // Click to toggle Nest / Perch!
+        // Click to select Branch & open the Branch / Nest Inspector Pill!
         perchHandle.on('pointerup', () => {
           if (!dragged) {
-            b.nest = !b.nest;
-            if (b.nest && b.nestX === undefined) {
-              b.nestX = b.x;
-              b.nestY = b.y - 4;
-            }
-            this.scene.redrawLevelLayout();
+            this.selectedTreeIndex = tIdx;
+            this.selectedBranch = { tIdx, bIdx };
             this.buildGizmos();
-            this.scene.floatText(b.x, b.y - 40, b.nest ? '🪺 NEST ENABLED!' : '🐦 PERCH ONLY', '#fde047', '#0f172a');
           }
         });
 
@@ -555,9 +553,10 @@ export class LevelDesigner {
           ng.strokeCircle(0, 0, 13);
 
           const nIcon = this.scene.add.text(0, 0, '🪺', { fontSize: '12px' }).setOrigin(0.5);
-          const nLabel = this.scene.add.text(0, -22, `NEST #${bIdx + 1}`, {
+          const styleShort = (b.nestStyle ?? 'twig_cup').replace('_', ' ').toUpperCase();
+          const nLabel = this.scene.add.text(0, -22, `NEST #${bIdx + 1} (${styleShort})`, {
             fontFamily: FONT,
-            fontSize: '11px',
+            fontSize: '10px',
             color: '#facc15',
             stroke: '#0f172a',
             strokeThickness: 3,
@@ -578,11 +577,27 @@ export class LevelDesigner {
           nestHandle.on('dragend', () => {
             if (nDragged) this.buildGizmos();
           });
+          nestHandle.on('pointerup', () => {
+            if (!nDragged) {
+              this.selectedTreeIndex = tIdx;
+              this.selectedBranch = { tIdx, bIdx };
+              this.buildGizmos();
+            }
+          });
 
           this.gizmoContainer?.add(nestHandle);
         }
       });
     });
+
+    // Floating Branch & Nest Inspector Pill for the selected branch
+    if (this.selectedBranch) {
+      const selTree = layout.trees[this.selectedBranch.tIdx];
+      const selBr = selTree?.branches[this.selectedBranch.bIdx];
+      if (selTree && selBr) {
+        this.buildBranchInspectorPill(selTree, selBr, this.selectedBranch.tIdx, this.selectedBranch.bIdx);
+      }
+    }
 
     // -------------------------------------------------------------
     // 3. Scenery Items Draggable Gizmos
@@ -925,5 +940,140 @@ export class LevelDesigner {
     this.scene.reloadDefaultLayout();
     this.buildGizmos();
     this.scene.floatText(640, 360, '↺ REVERTED TO DEFAULT LAYOUT', '#ef4444', '#450a0a');
+  }
+
+  private buildBranchInspectorPill(tree: TreeDef, b: BranchDef, tIdx: number, bIdx: number) {
+    if (!this.gizmoContainer) return;
+    const pillX = Phaser.Math.Clamp(b.x, 220, 1060);
+    const pillY = b.y > 260 ? b.y - 70 : b.y + 68;
+
+    const pill = this.scene.add.container(pillX, pillY);
+    const bg = this.scene.add.graphics();
+    bg.fillStyle(0x0f172a, 0.92);
+    bg.fillRoundedRect(-236, -24, 472, 48, 10);
+    bg.lineStyle(2, 0x38bdf8, 0.95);
+    bg.strokeRoundedRect(-236, -24, 472, 48, 10);
+    pill.add(bg);
+
+    const makeMiniBtn = (x: number, y: number, w: number, label: string, col: number, cb: () => void) => {
+      const c = this.scene.add.container(x, y);
+      const g = this.scene.add.graphics();
+      g.fillStyle(col, 0.9);
+      g.fillRoundedRect(-w / 2, -16, w, 32, 6);
+      g.lineStyle(1.5, 0xffffff, 0.45);
+      g.strokeRoundedRect(-w / 2, -16, w, 32, 6);
+      const t = this.scene.add.text(0, 0, label, {
+        fontFamily: FONT,
+        fontSize: '10px',
+        color: '#ffffff',
+        stroke: '#000000',
+        strokeThickness: 2,
+      }).setOrigin(0.5);
+      c.add([g, t]);
+      c.setSize(w, 32).setInteractive({ useHandCursor: true });
+      c.on('pointerdown', (p: Phaser.Input.Pointer) => {
+        p.event.stopPropagation();
+        cb();
+      });
+      pill.add(c);
+    };
+
+    const nestStyles: NestStyle[] = ['twig_cup', 'moss_cradle', 'blossom_bowl', 'woven_basket', 'bark_hollow'];
+    const curStyle = b.nestStyle ?? 'twig_cup';
+
+    // 1. Toggle Nest / Perch
+    makeMiniBtn(-196, 0, 66, b.nest ? '🪺 NEST: ON' : '🐦 PERCH', b.nest ? 0x15803d : 0x0369a1, () => {
+      b.nest = !b.nest;
+      if (b.nest && b.nestX === undefined) {
+        b.nestX = b.x;
+        b.nestY = b.y - 4;
+      }
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+    });
+
+    // 2. Cycle Nest Style
+    makeMiniBtn(-124, 0, 68, `🎨 ${curStyle.split('_')[0].toUpperCase()}`, 0x7c3aed, () => {
+      b.nest = true;
+      const nextIdx = (nestStyles.indexOf(curStyle) + 1) % nestStyles.length;
+      b.nestStyle = nestStyles[nextIdx];
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+      this.scene.floatText(b.x, b.y - 36, `🪺 NEST STYLE: ${b.nestStyle.toUpperCase()}`, '#fde047', '#0f172a');
+    });
+
+    // 3. Add Sub-Branch Fork from this branch
+    makeMiniBtn(-50, 0, 70, '🌿 +SUB-FORK', 0x0f766e, () => {
+      const dir = b.x >= tree.trunkX ? 1 : -1;
+      const sockX = Math.round(b.from[0] + (b.x - b.from[0]) * 0.56);
+      const sockY = Math.round(b.from[1] + (b.y - b.from[1]) * 0.56);
+      tree.branches.push({
+        from: [sockX, sockY],
+        x: Math.round(Phaser.Math.Clamp(sockX + dir * 78, 55, 1225)),
+        y: Math.round(Phaser.Math.Clamp(sockY - 46, 150, 560)),
+        startW: Math.max(12, Math.round(b.startW * 0.62)),
+        endW: Math.max(7, Math.round(b.endW * 0.68)),
+        nest: false,
+        leaves: true,
+        curve: -10,
+        parentBranchIndex: bIdx,
+        tSocket: 0.56,
+        subBranchCount: 1,
+      });
+      this.selectedBranch = { tIdx, bIdx: tree.branches.length - 1 };
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+      this.scene.floatText(sockX, sockY - 30, '🌿 SUB-BRANCH FORK ADDED!', '#4ade80', '#0f172a');
+    });
+
+    // 4. Cycle 3D X-Z Angle / Depth
+    const curZ = b.depth ?? 0.52;
+    makeMiniBtn(18, 0, 56, `🧭Z:${curZ.toFixed(1)}`, 0x0284c7, () => {
+      const zPresets = [-0.75, -0.35, 0.0, 0.45, 0.75, 1.05];
+      const idx = zPresets.findIndex((z) => z > curZ + 0.05);
+      b.depth = zPresets[idx === -1 ? 0 : idx];
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+      this.scene.floatText(b.x, b.y - 36, `🧭 3D X-Z ANGLE: Z=${b.depth.toFixed(2)}`, '#38bdf8', '#0f172a');
+    });
+
+    // 5. Cycle Branch Arch / Curve
+    makeMiniBtn(78, 0, 52, `⌒ ${b.curve ?? 0}`, 0xb45309, () => {
+      const curves = [-28, -16, -6, 6, 18, 30];
+      const cur = b.curve ?? -16;
+      const idx = curves.findIndex((c) => c > cur);
+      b.curve = curves[idx === -1 ? 0 : idx];
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+    });
+
+    // 6. Cycle Foliage Type
+    const fTypes: FoliageType[] = ['default', 'leaves', 'blossoms', 'pine_needles', 'moss_vines', 'none'];
+    const curF = b.foliageType ?? (b.leaves === false ? 'none' : 'default');
+    makeMiniBtn(140, 0, 58, `🍃 ${curF.slice(0, 4).toUpperCase()}`, 0x166534, () => {
+      const nextF = fTypes[(fTypes.indexOf(curF) + 1) % fTypes.length];
+      b.foliageType = nextF;
+      b.leaves = nextF !== 'none';
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+    });
+
+    // 7. Delete Branch
+    makeMiniBtn(198, 0, 40, '🗑️', 0xb91c1c, () => {
+      if (tree.branches.length <= 1) return;
+      tree.branches.splice(bIdx, 1);
+      // Fix parentBranchIndex references
+      for (const ob of tree.branches) {
+        if (ob.parentBranchIndex === bIdx) ob.parentBranchIndex = undefined;
+        else if (ob.parentBranchIndex !== undefined && ob.parentBranchIndex > bIdx) {
+          ob.parentBranchIndex--;
+        }
+      }
+      this.selectedBranch = null;
+      this.scene.redrawLevelLayout();
+      this.buildGizmos();
+    });
+
+    this.gizmoContainer.add(pill);
   }
 }

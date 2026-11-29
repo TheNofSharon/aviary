@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import { BIRD_CATALOGUE } from './data';
+import { register3DTextures } from './art3d';
 
 interface BirdLook {
   body: number;
@@ -306,7 +307,241 @@ function drawStudioEye(ctx: CanvasRenderingContext2D, ex: number, ey: number, er
  * Draws a richly shaded, anatomically sculpted avian model for every species and growth stage (0, 1, 2)
  * plus its multi-feathered articulated wing texture.
  */
+function drawPrototype2DCreature(
+  scene: Phaser.Scene,
+  key: 'mantis' | 'chameleon' | 'horned_frog' | 'tree_monitor',
+  stage: number
+) {
+  const sc = stage === 0 ? 0.72 : stage === 1 ? 0.86 : 1.0;
+  const cw = Math.round(108 * sc);
+  const ch = Math.round(88 * sc);
+  const cx = cw / 2;
+  const cy = ch / 2;
+
+  const render = (ctx: CanvasRenderingContext2D) => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(sc, sc);
+
+    if (key === 'mantis') {
+      // Orchid / Emerald Praying Mantis facing +X
+      ctx.strokeStyle = '#14532d';
+      ctx.lineWidth = 2.5;
+      // Walking legs
+      for (const lx of [-10, -2]) {
+        ctx.beginPath();
+        ctx.moveTo(lx, 6);
+        ctx.lineTo(lx - 8, 22);
+        ctx.lineTo(lx - 14, 30);
+        ctx.stroke();
+      }
+      // Abdomen
+      ctx.fillStyle = '#4ade80';
+      drawEllipse(ctx, -18, 6, 18, 9, -0.18);
+      ctx.fill();
+      ctx.stroke();
+      // Thorax
+      ctx.fillStyle = '#22c55e';
+      drawEllipse(ctx, 2, -2, 14, 5.5, -0.35);
+      ctx.fill();
+      ctx.stroke();
+      // Folded raptorial scythe-arms
+      ctx.strokeStyle = '#15803d';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(10, -6);
+      ctx.lineTo(22, 4);
+      ctx.lineTo(14, 16);
+      ctx.stroke();
+      // Triangular head + big compound eyes + antennae
+      ctx.fillStyle = '#86efac';
+      ctx.strokeStyle = '#14532d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(16, -22);
+      ctx.lineTo(26, -14);
+      ctx.lineTo(15, -7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(22, -16, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#166534';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(20, -21);
+      ctx.quadraticCurveTo(28, -32, 36, -28);
+      ctx.stroke();
+    } else if (key === 'chameleon') {
+      // Canopy Chameleon with curled tail, dorsal crest & turret eye facing +X
+      ctx.strokeStyle = '#064e3b';
+      ctx.lineWidth = 2.2;
+      // Curled spiral tail
+      ctx.lineWidth = 4.5;
+      ctx.strokeStyle = '#10b981';
+      ctx.beginPath();
+      ctx.arc(-26, 8, 10, 0, Math.PI * 1.75);
+      ctx.stroke();
+      // Body
+      ctx.fillStyle = '#10b981';
+      ctx.strokeStyle = '#064e3b';
+      ctx.lineWidth = 2;
+      drawEllipse(ctx, -2, 2, 22, 13, -0.05);
+      ctx.fill();
+      ctx.stroke();
+      // Stripes
+      ctx.fillStyle = '#a7f3d0';
+      for (const sx of [-10, 0, 10]) {
+        drawEllipse(ctx, sx, 2, 2.5, 9, 0.1);
+        ctx.fill();
+      }
+      // Casque head
+      ctx.fillStyle = '#059669';
+      ctx.beginPath();
+      ctx.moveTo(14, -12);
+      ctx.lineTo(30, -2);
+      ctx.lineTo(28, 8);
+      ctx.lineTo(14, 9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Swivel turret eye
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(21, -2, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#09090b';
+      ctx.beginPath();
+      ctx.arc(22, -2, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      // Legs
+      ctx.strokeStyle = '#065f46';
+      ctx.lineWidth = 3.2;
+      for (const lx of [-12, 10]) {
+        ctx.beginPath();
+        ctx.moveTo(lx, 12);
+        ctx.lineTo(lx + 2, 24);
+        ctx.stroke();
+      }
+    } else if (key === 'horned_frog') {
+      // Chunky Horned Canopy Frog facing +X
+      ctx.fillStyle = '#84cc16';
+      ctx.strokeStyle = '#365314';
+      ctx.lineWidth = 2.2;
+      drawEllipse(ctx, -2, 6, 24, 16, 0);
+      ctx.fill();
+      ctx.stroke();
+      // Cream belly
+      ctx.fillStyle = '#fef9c3';
+      drawEllipse(ctx, 2, 12, 16, 8, 0);
+      ctx.fill();
+      // Spots
+      ctx.fillStyle = '#4d7c0f';
+      for (const [sx, sy, r] of [[-12, 2, 4.5], [-2, -2, 5], [8, 2, 4]]) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Eye horns & big golden eyes
+      ctx.fillStyle = '#65a30d';
+      ctx.beginPath();
+      ctx.moveTo(10, -8);
+      ctx.lineTo(14, -19);
+      ctx.lineTo(19, -8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      ctx.arc(15, -5, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#09090b';
+      ctx.beginPath();
+      ctx.arc(16, -5, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      // Wide mouth
+      ctx.beginPath();
+      ctx.moveTo(6, 8);
+      ctx.lineTo(24, 7);
+      ctx.stroke();
+    } else {
+      // Emerald Tree Monitor Lizard facing +X
+      ctx.strokeStyle = '#14532d';
+      ctx.lineWidth = 2;
+      // Long sweeping tail
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#16a34a';
+      ctx.beginPath();
+      ctx.moveTo(-16, 4);
+      ctx.quadraticCurveTo(-36, -6, -46, 8);
+      ctx.stroke();
+      // Sleek body
+      ctx.fillStyle = '#16a34a';
+      ctx.strokeStyle = '#14532d';
+      ctx.lineWidth = 2;
+      drawEllipse(ctx, -2, 3, 21, 9.5, -0.04);
+      ctx.fill();
+      ctx.stroke();
+      // Spots
+      ctx.fillStyle = '#d9f99d';
+      for (const sx of [-12, -4, 4, 10]) {
+        ctx.beginPath();
+        ctx.arc(sx, 1, 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Tapered monitor head + forked tongue
+      ctx.fillStyle = '#22c55e';
+      ctx.beginPath();
+      ctx.moveTo(15, -6);
+      ctx.lineTo(36, -1);
+      ctx.lineTo(34, 6);
+      ctx.lineTo(15, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#09090b';
+      ctx.beginPath();
+      ctx.arc(24, -1, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#e11d48';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(35, 3);
+      ctx.lineTo(44, 4);
+      ctx.stroke();
+      // Legs
+      ctx.strokeStyle = '#15803d';
+      ctx.lineWidth = 3;
+      for (const lx of [-10, 10]) {
+        ctx.beginPath();
+        ctx.moveTo(lx, 10);
+        ctx.lineTo(lx + 4, 21);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  };
+
+  makeCanvas(scene, `bird_${key}_${stage}`, cw, ch, render);
+  makeCanvas(scene, `bird_${key}_${stage}_turn`, cw, ch, render);
+  makeCanvas(scene, `wing_${key}_${stage}`, 4, 4, () => {});
+  if (stage === 2) {
+    makeCanvas(scene, `bird_${key}`, cw, ch, render);
+    makeCanvas(scene, `bird_${key}_turn`, cw, ch, render);
+    makeCanvas(scene, `wing_${key}`, 4, 4, () => {});
+  }
+}
+
 function drawSimpleBird(scene: Phaser.Scene, key: string, s: BirdLook, stage: number) {
+  if (key === 'mantis' || key === 'chameleon' || key === 'horned_frog' || key === 'tree_monitor') {
+    drawPrototype2DCreature(scene, key, stage);
+    return;
+  }
   const sc = stage === 0 ? 0.72 : stage === 1 ? 0.86 : 1.0;
   const cw = stage === 0 ? 84 : stage === 1 ? 92 : 100;
   const ch = stage === 0 ? 76 : stage === 1 ? 82 : 86;
@@ -1955,6 +2190,557 @@ export function makeTextures(scene: Phaser.Scene) {
     ctx.fillText('$', 18.6, 19.2);
     ctx.fillStyle = '#78350f';
     ctx.fillText('$', 18, 18.5);
+  });
+
+  // =========================================================================
+  // 6 RADICALLY DIVERSE ARTISAN BREAD CRUMB SHAPES (Tier 1 Basic Food)
+  // =========================================================================
+
+  // crumb_0: Chunky Baguette Crust Block (thick blocky crust with toasted dark-brown top & airy crumb)
+  makeCanvas(scene, 'crumb_0', 26, 16, (ctx) => {
+    // Soft cream sourdough base
+    const bGrad = ctx.createLinearGradient(2, 6, 24, 15);
+    bGrad.addColorStop(0, '#fef08a');
+    bGrad.addColorStop(1, '#fefce8');
+    ctx.fillStyle = bGrad;
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(3, 6);
+    ctx.lineTo(23, 5);
+    ctx.lineTo(24, 14);
+    ctx.lineTo(2, 15);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Dark toasted baguette top crust bar
+    const cGrad = ctx.createLinearGradient(2, 2, 24, 6);
+    cGrad.addColorStop(0, '#451a03');
+    cGrad.addColorStop(0.5, '#78350f');
+    cGrad.addColorStop(1, '#59260a');
+    ctx.fillStyle = cGrad;
+    ctx.fillRect(2, 2, 22, 5);
+    ctx.strokeStyle = '#270e02';
+    ctx.strokeRect(2, 2, 22, 5);
+
+    // Porous bread holes
+    ctx.fillStyle = '#ca8a04';
+    ctx.fillRect(7, 9, 2, 1.5);
+    ctx.fillRect(15, 10, 2.5, 1.8);
+    ctx.fillRect(11, 12, 1.8, 1.4);
+  });
+
+  // crumb_1: Curved Pretzel / Bagel Twist Flake (C-shaped toasted loop with coarse salt crystals)
+  makeCanvas(scene, 'crumb_1', 26, 22, (ctx) => {
+    const pGrad = ctx.createLinearGradient(4, 4, 22, 18);
+    pGrad.addColorStop(0, '#78350f');
+    pGrad.addColorStop(0.5, '#b45309');
+    pGrad.addColorStop(1, '#f59e0b');
+    ctx.strokeStyle = pGrad;
+    ctx.lineWidth = 4.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(13, 11, 7.5, Math.PI * 0.25, Math.PI * 1.85);
+    ctx.stroke();
+
+    // Deep roasted crust outline
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Shiny coarse salt / sesame crystals
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(8, 7, 1.8, 1.8);
+    ctx.fillRect(17, 8, 1.8, 1.8);
+    ctx.fillRect(15, 16, 1.8, 1.8);
+  });
+
+  // crumb_2: Round Soft Golden Brioche Morsel (plump spherical golden muffin/brioche crumb)
+  makeCanvas(scene, 'crumb_2', 20, 20, (ctx) => {
+    const cGrad = ctx.createRadialGradient(8, 7, 2, 10, 10, 9);
+    cGrad.addColorStop(0, '#fffbeb');
+    cGrad.addColorStop(0.4, '#fde047');
+    cGrad.addColorStop(0.8, '#f59e0b');
+    cGrad.addColorStop(1, '#b45309');
+    ctx.fillStyle = cGrad;
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(10, 10, 8.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft butter highlight & pores
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+    ctx.beginPath();
+    ctx.arc(7.5, 6.5, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ca8a04';
+    ctx.fillRect(11, 12, 1.4, 1.4);
+    ctx.fillRect(7, 13, 1.2, 1.2);
+  });
+
+  // crumb_3: Crisp Flatbread Triangle Shard (sharp geometric triangle cracker with roasted blisters)
+  makeCanvas(scene, 'crumb_3', 24, 18, (ctx) => {
+    const cGrad = ctx.createLinearGradient(2, 2, 22, 16);
+    cGrad.addColorStop(0, '#fde68a');
+    cGrad.addColorStop(0.6, '#d97706');
+    cGrad.addColorStop(1, '#78350f');
+    ctx.fillStyle = cGrad;
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(3, 15);
+    ctx.lineTo(21, 3);
+    ctx.lineTo(17, 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Dark crispy blister bubble
+    ctx.fillStyle = '#451a03';
+    drawEllipse(ctx, 11, 10, 2.5, 1.8, -0.4);
+    ctx.fill();
+    drawEllipse(ctx, 16, 8, 1.8, 1.2, 0.2);
+    ctx.fill();
+  });
+
+  // crumb_4: Airy Rustic Loaf Bubble Cluster (clover/honeycomb shaped multi-pore cluster)
+  makeCanvas(scene, 'crumb_4', 26, 22, (ctx) => {
+    const cGrad = ctx.createRadialGradient(11, 10, 2, 13, 12, 11);
+    cGrad.addColorStop(0, '#fffbeb');
+    cGrad.addColorStop(0.55, '#fde047');
+    cGrad.addColorStop(1, '#92400e');
+    ctx.fillStyle = cGrad;
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1.1;
+
+    // 3 distinct bubbly lobes
+    ctx.beginPath();
+    ctx.arc(8, 9, 6.5, 0, Math.PI * 2);
+    ctx.arc(17, 8, 6.8, 0, Math.PI * 2);
+    ctx.arc(13, 15, 6.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Large porous crumb holes
+    ctx.fillStyle = '#ca8a04';
+    ctx.fillRect(7, 8, 2, 2);
+    ctx.fillRect(16, 7, 2.2, 1.8);
+    ctx.fillRect(12, 14, 2, 1.8);
+  });
+
+  // crumb_5: Dark Rye Pumpernickel Shard (deep dark rustic rye bread crumb with dark grain flecks)
+  makeCanvas(scene, 'crumb_5', 22, 18, (ctx) => {
+    const cGrad = ctx.createLinearGradient(2, 2, 20, 16);
+    cGrad.addColorStop(0, '#3f210d');
+    cGrad.addColorStop(0.45, '#5c3317');
+    cGrad.addColorStop(0.85, '#854d0e');
+    ctx.fillStyle = cGrad;
+    ctx.strokeStyle = '#1e0e05';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(3, 8);
+    ctx.lineTo(8, 2);
+    ctx.lineTo(19, 4);
+    ctx.lineTo(20, 14);
+    ctx.lineTo(11, 17);
+    ctx.lineTo(2, 13);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Roasted caraway seed flecks
+    ctx.fillStyle = '#1c1917';
+    drawEllipse(ctx, 8, 9, 2.2, 0.9, 0.35);
+    ctx.fill();
+    drawEllipse(ctx, 14, 11, 2.4, 1.0, -0.4);
+    ctx.fill();
+  });
+
+  // Default alias 'crumb' points to crumb_0 for shop icon display
+  makeCanvas(scene, 'crumb', 26, 16, (ctx) => {
+    const bGrad = ctx.createLinearGradient(2, 6, 24, 15);
+    bGrad.addColorStop(0, '#fef08a');
+    bGrad.addColorStop(1, '#fefce8');
+    ctx.fillStyle = bGrad;
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(3, 6);
+    ctx.lineTo(23, 5);
+    ctx.lineTo(24, 14);
+    ctx.lineTo(2, 15);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    const cGrad = ctx.createLinearGradient(2, 2, 24, 6);
+    cGrad.addColorStop(0, '#451a03');
+    cGrad.addColorStop(0.5, '#78350f');
+    cGrad.addColorStop(1, '#59260a');
+    ctx.fillStyle = cGrad;
+    ctx.fillRect(2, 2, 22, 5);
+    ctx.strokeStyle = '#270e02';
+    ctx.strokeRect(2, 2, 22, 5);
+
+    ctx.fillStyle = '#ca8a04';
+    ctx.fillRect(7, 9, 2, 1.5);
+    ctx.fillRect(15, 10, 2.5, 1.8);
+    ctx.fillRect(11, 12, 1.8, 1.4);
+  });
+
+  // =========================================================================
+  // TIER 3 NUTRITIONAL SUPERFOOD: PLUMP GOLDEN GRUBS
+  // (50% Leaf Glider Boat, 50% Dandelion Puff Parasol)
+  // =========================================================================
+
+  // grub_leaf: Lifelike curled golden beetle grub resting in a fresh green leaf glider boat
+  makeCanvas(scene, 'grub_leaf', 40, 42, (ctx) => {
+    // Gossamer silk suspension lines
+    ctx.strokeStyle = 'rgba(220, 252, 231, 0.85)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(9, 6); ctx.lineTo(13, 22);
+    ctx.moveTo(31, 6); ctx.lineTo(27, 22);
+    ctx.stroke();
+
+    // Vibrant curled green forest leaf boat with ribbed texture
+    const lGrad = ctx.createRadialGradient(20, 24, 3, 20, 27, 18);
+    lGrad.addColorStop(0, '#86efac');
+    lGrad.addColorStop(0.5, '#22c55e');
+    lGrad.addColorStop(1, '#14532d');
+    ctx.fillStyle = lGrad;
+    ctx.strokeStyle = '#052e16';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(4, 25);
+    ctx.quadraticCurveTo(20, 17, 36, 25);
+    ctx.quadraticCurveTo(28, 36, 20, 37);
+    ctx.quadraticCurveTo(10, 36, 4, 25);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Leaf center vein and lateral veins
+    ctx.strokeStyle = 'rgba(220, 252, 231, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(5, 25); ctx.quadraticCurveTo(20, 29, 35, 25);
+    ctx.stroke();
+    for (let vx = 10; vx <= 30; vx += 5) {
+      ctx.beginPath();
+      ctx.moveTo(vx, 27); ctx.lineTo(vx + (vx > 20 ? 3 : -3), 33);
+      ctx.stroke();
+    }
+
+    // Lifelike 8-segment C-curved insect larva (grub/caterpillar)
+    // Segments from tail (left) to head (right):
+    const segs = [
+      { x: 9, y: 22, rx: 3.2, ry: 3.8, rot: 0.25 },   // 0: tail
+      { x: 12.5, y: 24, rx: 3.6, ry: 4.4, rot: 0.15 }, // 1: posterior abdomen
+      { x: 16.5, y: 25.5, rx: 4.0, ry: 4.8, rot: 0.05 },// 2: lower mid
+      { x: 21, y: 25.5, rx: 4.2, ry: 5.0, rot: -0.05 },// 3: plump center
+      { x: 25.5, y: 24, rx: 3.9, ry: 4.6, rot: -0.15 },// 4: anterior abdomen
+      { x: 29.5, y: 22, rx: 3.5, ry: 4.2, rot: -0.25 },// 5: metathorax
+      { x: 33, y: 20, rx: 3.0, ry: 3.6, rot: -0.35 },  // 6: prothorax
+    ];
+
+    // Draw body segments with organic cuticle gradient and transverse crease rings
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const g = ctx.createRadialGradient(s.x - 1, s.y - 1.5, 0.5, s.x, s.y, s.ry);
+      g.addColorStop(0, '#fef9c3'); // soft creamy highlight
+      g.addColorStop(0.45, '#fde047'); // translucent golden body
+      g.addColorStop(0.85, '#eab308'); // warm honey
+      g.addColorStop(1.0, '#92400e');  // amber intersegmental crease
+      ctx.fillStyle = g;
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      drawEllipse(ctx, s.x, s.y, s.rx, s.ry, s.rot);
+      ctx.fill();
+      ctx.stroke();
+
+      // Lateral breathing spiracles (tiny dark amber dots along flank)
+      if (i >= 1 && i <= 5) {
+        ctx.fillStyle = '#78350f';
+        ctx.beginPath();
+        ctx.arc(s.x, s.y - 0.5, 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 3 pairs of jointed claw legs reaching forward from thoracic segments
+    ctx.strokeStyle = '#9a3412';
+    ctx.lineWidth = 1.1;
+    const legStarts = [{ x: 26, y: 26 }, { x: 29, y: 24.5 }, { x: 32, y: 22.5 }];
+    for (let li = 0; li < legStarts.length; li++) {
+      const ls = legStarts[li];
+      ctx.beginPath();
+      ctx.moveTo(ls.x, ls.y);
+      ctx.lineTo(ls.x + 2, ls.y + 3.5);
+      ctx.lineTo(ls.x + 4, ls.y + 4.5);
+      ctx.stroke();
+      // Tiny claw tip
+      ctx.fillStyle = '#451a03';
+      ctx.beginPath();
+      ctx.arc(ls.x + 4, ls.y + 4.5, 0.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Hard glossy chitinous head capsule (distinct chestnut amber, not yellow!)
+    const hx = 35.5;
+    const hy = 18;
+    const hGrad = ctx.createRadialGradient(hx - 1, hy - 1, 0.5, hx, hy, 3.2);
+    hGrad.addColorStop(0, '#b45309');
+    hGrad.addColorStop(0.6, '#78350f');
+    hGrad.addColorStop(1, '#451a03');
+    ctx.fillStyle = hGrad;
+    ctx.strokeStyle = '#270e02';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    drawEllipse(ctx, hx, hy, 2.6, 3.0, -0.4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Dark biting mandibles / pincers pointing down
+    ctx.fillStyle = '#3b1204';
+    ctx.beginPath();
+    ctx.moveTo(hx + 1.2, hy + 1.8);
+    ctx.lineTo(hx + 2.8, hy + 3.6);
+    ctx.lineTo(hx + 1.6, hy + 3.2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Jet-black glossy stemmata (eye) with white catchlight
+    ctx.fillStyle = '#09090b';
+    ctx.beginPath();
+    ctx.arc(hx + 0.6, hy - 0.8, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(hx + 0.4, hy - 1.1, 0.6, 0.6);
+  });
+
+  // grub_dandelion: Lifelike wriggling caterpillar/grub dangling under a fluffy dandelion puff parasol
+  makeCanvas(scene, 'grub_dandelion', 40, 46, (ctx) => {
+    // Radiant white dandelion seed parasol filaments spreading from central node (20, 11)
+    const cx = 20;
+    const cy = 11;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 1.6 + Math.PI * 0.2;
+      const r = 12 + (i % 2) * 2.5;
+      const ex = cx + Math.cos(a) * r;
+      const ey = cy - Math.sin(a) * (r * 0.65);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+
+      // Fluffy white feather tufts at tip
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(240, 253, 250, 0.7)';
+      ctx.beginPath();
+      ctx.arc(ex + Math.cos(a) * 1.2, ey - 0.8, 1.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Slender central dandelion stem
+    ctx.strokeStyle = '#4ade80';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx, 26);
+    ctx.stroke();
+
+    // Sinuous S-curved wriggling caterpillar body holding the stem
+    const dSegs = [
+      { x: cx - 5, y: 39, rx: 2.8, ry: 3.2, rot: -0.3 }, // tail tip curled
+      { x: cx - 2, y: 37, rx: 3.2, ry: 3.8, rot: -0.1 }, // posterior
+      { x: cx + 1, y: 33.5, rx: 3.8, ry: 4.4, rot: 0.15 },// abdomen
+      { x: cx + 3, y: 29, rx: 4.0, ry: 4.6, rot: 0.1 },  // mid body
+      { x: cx + 2, y: 24.5, rx: 3.6, ry: 4.0, rot: -0.05 },// thorax
+      { x: cx - 0.5, y: 20.5, rx: 3.0, ry: 3.5, rot: -0.2 },// neck
+    ];
+
+    for (let i = 0; i < dSegs.length; i++) {
+      const s = dSegs[i];
+      const g = ctx.createRadialGradient(s.x - 1, s.y - 1, 0.5, s.x, s.y, s.ry);
+      g.addColorStop(0, '#fef9c3');
+      g.addColorStop(0.45, '#fde047');
+      g.addColorStop(0.85, '#eab308');
+      g.addColorStop(1.0, '#92400e');
+      ctx.fillStyle = g;
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      drawEllipse(ctx, s.x, s.y, s.rx, s.ry, s.rot);
+      ctx.fill();
+      ctx.stroke();
+
+      // Lateral spiracle pores
+      if (i >= 1 && i <= 4) {
+        ctx.fillStyle = '#78350f';
+        ctx.beginPath();
+        ctx.arc(s.x + 1.2, s.y, 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Jointed thoracic claw legs clutching the central stem!
+    ctx.strokeStyle = '#9a3412';
+    ctx.lineWidth = 1.1;
+    const gripY = [23, 25.5, 28];
+    for (const gy of gripY) {
+      ctx.beginPath();
+      ctx.moveTo(cx + 1, gy);
+      ctx.lineTo(cx - 1.5, gy + 1);
+      ctx.lineTo(cx - 3, gy + 0.5);
+      ctx.stroke();
+    }
+
+    // Chestnut chitinous head capsule
+    const hx = cx - 2;
+    const hy = 17.5;
+    const hGrad = ctx.createRadialGradient(hx - 0.5, hy - 0.5, 0.4, hx, hy, 2.8);
+    hGrad.addColorStop(0, '#b45309');
+    hGrad.addColorStop(0.6, '#78350f');
+    hGrad.addColorStop(1, '#451a03');
+    ctx.fillStyle = hGrad;
+    ctx.strokeStyle = '#270e02';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    drawEllipse(ctx, hx, hy, 2.5, 2.7, -0.3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Mandibles
+    ctx.fillStyle = '#3b1204';
+    ctx.beginPath();
+    ctx.moveTo(hx - 0.8, hy + 1.6);
+    ctx.lineTo(hx - 2.2, hy + 3.0);
+    ctx.lineTo(hx - 1.0, hy + 2.8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Eye
+    ctx.fillStyle = '#09090b';
+    ctx.beginPath();
+    ctx.arc(hx - 0.6, hy - 0.6, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(hx - 0.8, hy - 0.9, 0.5, 0.5);
+  });
+
+  // Alias 'grub' points to lifelike grub_leaf for shop icon
+  makeCanvas(scene, 'grub', 40, 42, (ctx) => {
+    // Gossamer silk suspension lines
+    ctx.strokeStyle = 'rgba(220, 252, 231, 0.85)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(9, 6); ctx.lineTo(13, 22);
+    ctx.moveTo(31, 6); ctx.lineTo(27, 22);
+    ctx.stroke();
+
+    // Vibrant curled green forest leaf boat
+    const lGrad = ctx.createRadialGradient(20, 24, 3, 20, 27, 18);
+    lGrad.addColorStop(0, '#86efac');
+    lGrad.addColorStop(0.5, '#22c55e');
+    lGrad.addColorStop(1, '#14532d');
+    ctx.fillStyle = lGrad;
+    ctx.strokeStyle = '#052e16';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(4, 25);
+    ctx.quadraticCurveTo(20, 17, 36, 25);
+    ctx.quadraticCurveTo(28, 36, 20, 37);
+    ctx.quadraticCurveTo(10, 36, 4, 25);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 8-segment curled caterpillar
+    const segs = [
+      { x: 9, y: 22, rx: 3.2, ry: 3.8, rot: 0.25 },
+      { x: 12.5, y: 24, rx: 3.6, ry: 4.4, rot: 0.15 },
+      { x: 16.5, y: 25.5, rx: 4.0, ry: 4.8, rot: 0.05 },
+      { x: 21, y: 25.5, rx: 4.2, ry: 5.0, rot: -0.05 },
+      { x: 25.5, y: 24, rx: 3.9, ry: 4.6, rot: -0.15 },
+      { x: 29.5, y: 22, rx: 3.5, ry: 4.2, rot: -0.25 },
+      { x: 33, y: 20, rx: 3.0, ry: 3.6, rot: -0.35 },
+    ];
+
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const g = ctx.createRadialGradient(s.x - 1, s.y - 1.5, 0.5, s.x, s.y, s.ry);
+      g.addColorStop(0, '#fef9c3');
+      g.addColorStop(0.45, '#fde047');
+      g.addColorStop(0.85, '#eab308');
+      g.addColorStop(1.0, '#92400e');
+      ctx.fillStyle = g;
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      drawEllipse(ctx, s.x, s.y, s.rx, s.ry, s.rot);
+      ctx.fill();
+      ctx.stroke();
+
+      if (i >= 1 && i <= 5) {
+        ctx.fillStyle = '#78350f';
+        ctx.beginPath();
+        ctx.arc(s.x, s.y - 0.5, 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Legs
+    ctx.strokeStyle = '#9a3412';
+    ctx.lineWidth = 1.1;
+    const legStarts = [{ x: 26, y: 26 }, { x: 29, y: 24.5 }, { x: 32, y: 22.5 }];
+    for (const ls of legStarts) {
+      ctx.beginPath();
+      ctx.moveTo(ls.x, ls.y);
+      ctx.lineTo(ls.x + 2, ls.y + 3.5);
+      ctx.lineTo(ls.x + 4, ls.y + 4.5);
+      ctx.stroke();
+    }
+
+    // Head capsule
+    const hx = 35.5;
+    const hy = 18;
+    const hGrad = ctx.createRadialGradient(hx - 1, hy - 1, 0.5, hx, hy, 3.2);
+    hGrad.addColorStop(0, '#b45309');
+    hGrad.addColorStop(0.6, '#78350f');
+    hGrad.addColorStop(1, '#451a03');
+    ctx.fillStyle = hGrad;
+    ctx.strokeStyle = '#270e02';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    drawEllipse(ctx, hx, hy, 2.6, 3.0, -0.4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#3b1204';
+    ctx.beginPath();
+    ctx.moveTo(hx + 1.2, hy + 1.8);
+    ctx.lineTo(hx + 2.8, hy + 3.6);
+    ctx.lineTo(hx + 1.6, hy + 3.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#09090b';
+    ctx.beginPath();
+    ctx.arc(hx + 0.6, hy - 0.8, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(hx + 0.4, hy - 1.1, 0.6, 0.6);
   });
 
   // seed: 3D Maple Samara (Helicopter Seed) - Horizontal Rotor Orientation with Veined Wing & Plump Nutlet
@@ -4573,6 +5359,67 @@ export function makeTextures(scene: Phaser.Scene) {
     });
   });
 
+  // silk_cocoon (Silken web wrap for entangled birds)
+  makeCanvas(scene, 'silk_cocoon', 56, 46, (ctx) => {
+    // Semi-translucent silken mummy wrap
+    const gCocoon = ctx.createRadialGradient(28, 23, 4, 28, 23, 22);
+    gCocoon.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+    gCocoon.addColorStop(0.65, 'rgba(241, 245, 249, 0.78)');
+    gCocoon.addColorStop(1, 'rgba(203, 213, 225, 0.45)');
+    ctx.fillStyle = gCocoon;
+    drawEllipse(ctx, 28, 23, 25, 18);
+    ctx.fill();
+
+    // Crisscrossing dense silk threads
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.lineWidth = 1.6;
+    const strands = [
+      [[8, 14], [28, 32], [48, 18]],
+      [[10, 28], [26, 12], [46, 30]],
+      [[14, 8], [34, 24], [42, 38]],
+      [[6, 22], [30, 20], [50, 24]],
+      [[18, 36], [32, 10], [40, 14]],
+      [[12, 18], [28, 23], [44, 26]],
+    ];
+    for (const [p0, p1, p2] of strands) {
+      ctx.beginPath();
+      ctx.moveTo(p0[0], p0[1]);
+      ctx.quadraticCurveTo(p1[0], p1[1], p2[0], p2[1]);
+      ctx.stroke();
+    }
+
+    // Glowing sticky dew drops
+    [[16, 15], [38, 14], [22, 31], [36, 29], [28, 18]].forEach(([x, y]) => {
+      ctx.fillStyle = '#38bdf8';
+      drawEllipse(ctx, x, y, 2.0, 2.0); ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      drawEllipse(ctx, x - 0.5, y - 0.5, 0.9, 0.9); ctx.fill();
+    });
+  });
+
+  // silk_projectile (Spider-Man web projectile shot by giant spider)
+  makeCanvas(scene, 'silk_projectile', 24, 24, (ctx) => {
+    // Glowing central silk bolus
+    const gSilk = ctx.createRadialGradient(12, 12, 2, 12, 12, 10);
+    gSilk.addColorStop(0, '#ffffff');
+    gSilk.addColorStop(0.5, '#e0f2fe');
+    gSilk.addColorStop(1, 'rgba(186, 230, 253, 0.3)');
+    ctx.fillStyle = gSilk;
+    drawEllipse(ctx, 12, 12, 9, 9);
+    ctx.fill();
+
+    // Radial web spokes
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 1.4;
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 3;
+      ctx.beginPath();
+      ctx.moveTo(12, 12);
+      ctx.lineTo(12 + Math.cos(a) * 10, 12 + Math.sin(a) * 10);
+      ctx.stroke();
+    }
+  });
+
   // truffle (3D gnarled black diamond truffle)
   makeCanvas(scene, 'truffle', 22, 22, (ctx) => {
     const gT = ctx.createRadialGradient(8, 8, 1, 11, 11, 10);
@@ -5852,4 +6699,5 @@ export function makeTextures(scene: Phaser.Scene) {
   g.generateTexture('master_trophy', 64, 64);
 
   g.destroy();
+  register3DTextures(scene);
 }

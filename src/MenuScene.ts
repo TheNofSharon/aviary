@@ -5,6 +5,11 @@ import { LogbookUI } from './LogbookUI';
 import { AviaryScene } from './AviaryScene';
 import { ACHIEVEMENTS, getUnlockedCount, isAchievementUnlocked } from './achievements';
 import { isSoundOn, isMusicOn, toggleSound, toggleMusic, playButtonClickSound } from './audio';
+import { MenuMascot3D } from './Stage3D';
+import { MenuFeederCamera } from './MenuFeederCamera';
+import { PetShowcase3D } from './ShopHabitat3D';
+import { renderStagePetSelectUI } from './StagePetSelectUI';
+import { mountRor2Roguelike } from './Ror2Scene';
 
 const W = 1280;
 const H = 720;
@@ -33,6 +38,9 @@ export class MenuScene extends Phaser.Scene {
   private view: MenuView = 'main_menu';
   private aspectRatio: '16:9' | '4:3' = '16:9';
   private selectedChallengeId = 'predator_onslaught';
+  private mascot3D?: MenuMascot3D;
+  private feederCam?: MenuFeederCamera;
+  private petShowcase3D?: PetShowcase3D;
 
   constructor() {
     super('Menu');
@@ -43,6 +51,9 @@ export class MenuScene extends Phaser.Scene {
   }
 
   init(data: MenuData) {
+    this.mascot3D = undefined;
+    this.petShowcase3D?.destroy();
+    this.petShowcase3D = undefined;
     const save = loadSave();
     this.maxUnlockedLevel = Math.max(1, save.level);
     this.aspectRatio = save.aspectRatio ?? '16:9';
@@ -69,6 +80,12 @@ export class MenuScene extends Phaser.Scene {
   create() {
     makeTextures(this);
     this.events.off('refresh');
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('sandbox') === '1' || params.get('test') === '1') {
+      this.scene.start('Aviary', { testSandbox: true, level: 1 });
+      return;
+    }
 
     const ws = getWorldAndStage(this.level);
     const th = ws.world.theme;
@@ -130,56 +147,37 @@ export class MenuScene extends Phaser.Scene {
     const timeTrialUnlocked = this.maxUnlockedLevel > 4;
 
     // -------------------------------------------------------------------------
-    // LEFT SIDE: BIRCH PARCHMENT SPEECH SCROLL & COMPANION ON MOSSY BOULDER
+    // LEFT SIDE: KEEPER WELCOME PLAQUE & INTERACTIVE BIRD FEEDER CAMERA
     // -------------------------------------------------------------------------
-    const bubbleX = 270;
-    const bubbleY = 140;
-    const bubbleW = 340;
-    const bubbleH = 125;
+    const bubbleX = 355;
+    const bubbleY = 72;
+    const bubbleW = 460;
+    const bubbleH = 68;
 
     const bgGfx = this.add.graphics();
     // Soft shadow
     bgGfx.fillStyle(0x000000, 0.22);
-    bgGfx.fillRoundedRect(bubbleX - bubbleW / 2 + 4, bubbleY - bubbleH / 2 + 6, bubbleW, bubbleH, 22);
+    bgGfx.fillRoundedRect(bubbleX - bubbleW / 2 + 4, bubbleY - bubbleH / 2 + 6, bubbleW, bubbleH, 18);
 
     // Birch Parchment Body (Warm natural cream with rich woody border)
     bgGfx.fillStyle(0xfdf8eb, 0.98);
-    bgGfx.fillRoundedRect(bubbleX - bubbleW / 2, bubbleY - bubbleH / 2, bubbleW, bubbleH, 22);
+    bgGfx.fillRoundedRect(bubbleX - bubbleW / 2, bubbleY - bubbleH / 2, bubbleW, bubbleH, 18);
     bgGfx.lineStyle(3, 0x5c3818, 1);
-    bgGfx.strokeRoundedRect(bubbleX - bubbleW / 2, bubbleY - bubbleH / 2, bubbleW, bubbleH, 22);
+    bgGfx.strokeRoundedRect(bubbleX - bubbleW / 2, bubbleY - bubbleH / 2, bubbleW, bubbleH, 18);
 
     // Inner subtle parchment border ring
     bgGfx.lineStyle(1.2, 0xd4c29a, 0.7);
-    bgGfx.strokeRoundedRect(bubbleX - bubbleW / 2 + 5, bubbleY - bubbleH / 2 + 5, bubbleW - 10, bubbleH - 10, 18);
+    bgGfx.strokeRoundedRect(bubbleX - bubbleW / 2 + 4, bubbleY - bubbleH / 2 + 4, bubbleW - 8, bubbleH - 8, 14);
 
-    // Comic pointer tail pointing down towards the mascot on the boulder
-    bgGfx.fillStyle(0xfdf8eb, 1);
-    bgGfx.fillPoints([
-      new Phaser.Math.Vector2(bubbleX - 70, bubbleY + bubbleH / 2 - 2),
-      new Phaser.Math.Vector2(bubbleX - 35, bubbleY + bubbleH / 2 - 2),
-      new Phaser.Math.Vector2(bubbleX - 82, bubbleY + bubbleH / 2 + 25),
-    ], true);
-    bgGfx.lineStyle(3, 0x5c3818, 1);
-    bgGfx.lineBetween(bubbleX - 70, bubbleY + bubbleH / 2 - 2, bubbleX - 82, bubbleY + bubbleH / 2 + 25);
-    bgGfx.lineBetween(bubbleX - 35, bubbleY + bubbleH / 2 - 2, bubbleX - 82, bubbleY + bubbleH / 2 + 25);
-
-    // Bubble Text
-    this.add.text(bubbleX, bubbleY - 30, 'WELCOME TO AVIARY,', {
+    const playerName = (save.playerName || 'KEEPER').toUpperCase();
+    this.add.text(bubbleX, bubbleY - 13, `🌿 KEEPER'S SANCTUARY: ${playerName} 🌿`, {
       fontFamily: FONT,
-      fontSize: '15px',
+      fontSize: '18px',
       fontStyle: 'bold',
       color: '#2d6a4f',
     }).setOrigin(0.5);
 
-    const playerName = (save.playerName || 'KEEPER').toUpperCase();
-    this.add.text(bubbleX, bubbleY - 3, `${playerName}!`, {
-      fontFamily: FONT,
-      fontSize: '28px',
-      fontStyle: 'bold',
-      color: '#451a03',
-    }).setOrigin(0.5);
-
-    const changeTxt = this.add.text(bubbleX, bubbleY + 28, 'If this is not you, click here.', {
+    const changeTxt = this.add.text(bubbleX, bubbleY + 14, 'Click here to change Keeper name', {
       fontFamily: FONT,
       fontSize: '12px',
       fontStyle: 'bold',
@@ -197,62 +195,10 @@ export class MenuScene extends Phaser.Scene {
     changeTxt.on('pointerover', () => changeTxt.setColor('#047857'));
     changeTxt.on('pointerout', () => changeTxt.setColor('#059669'));
 
-    // Left Mascot Scene: Mossy Granite River Boulder & Hollowed Cedar Seed Trough
-    const stoneX = 240;
-    const stoneY = 535;
-    const cg = this.add.graphics();
-
-    // Natural ground shadow
-    cg.fillStyle(0x000000, 0.32);
-    cg.fillEllipse(stoneX + 15, stoneY + 70, 260, 52);
-
-    // Mossy Granite River Boulder (Tiered natural river rock)
-    cg.fillStyle(0x334155, 1);
-    cg.fillRoundedRect(stoneX - 95, stoneY - 20, 190, 85, 36);
-    cg.fillStyle(0x475569, 1);
-    cg.fillRoundedRect(stoneX - 88, stoneY - 32, 175, 75, 32);
-    cg.fillStyle(0x64748b, 1);
-    cg.fillRoundedRect(stoneX - 75, stoneY - 40, 150, 48, 24);
-
-    // Lush Emerald & Forest Moss Patches creeping over boulder
-    const drawMossPatch = (mx: number, my: number, mw: number, mh: number) => {
-      cg.fillStyle(0x1e3a1e, 1);
-      cg.fillEllipse(mx, my + 1, mw, mh);
-      cg.fillStyle(0x2d6a4f, 1);
-      cg.fillEllipse(mx, my, mw - 2, mh - 2);
-      cg.fillStyle(0x52b788, 0.9);
-      cg.fillEllipse(mx - 2, my - 2, mw * 0.6, mh * 0.5);
-    };
-    drawMossPatch(stoneX - 45, stoneY - 38, 55, 20);
-    drawMossPatch(stoneX + 25, stoneY - 42, 65, 22);
-    drawMossPatch(stoneX + 60, stoneY - 15, 45, 18);
-    drawMossPatch(stoneX - 75, stoneY + 12, 38, 16);
-
-    // Hollowed Rustic Cedar Log / Feeder Trough nestled by the boulder
-    const troughX = stoneX - 70;
-    const troughY = stoneY + 44;
-    cg.fillStyle(0x2b1408, 1);
-    cg.fillRoundedRect(troughX - 48, troughY - 10, 96, 32, 12);
-    cg.fillStyle(0x45230c, 1);
-    cg.fillRoundedRect(troughX - 45, troughY - 8, 90, 26, 10);
-    cg.fillStyle(0x200e05, 1);
-    cg.fillEllipse(troughX, troughY, 74, 16); // Hollow interior
-
-    // Golden Seeds & Forest Acorns filling the trough
-    cg.fillStyle(0xd97706, 1);
-    cg.fillEllipse(troughX, troughY + 1, 64, 12);
-    cg.fillStyle(0xfde047, 1);
-    for (let i = 0; i < 14; i++) {
-      const ox = (i % 5) * 12 - 24 + (i > 7 ? 6 : 0);
-      const oy = Math.floor(i / 5) * 4 - 3;
-      cg.fillCircle(troughX + ox, troughY + oy, 3.5);
-    }
-    // Sparkling Gems nestled among the seeds
-    this.add.image(troughX + 22, troughY - 3, 'gem').setScale(0.72);
-    this.add.image(troughX - 18, troughY - 1, 'gem').setScale(0.8);
-
-    // Perched Animated 2.5D Mascot Bird on the mossy boulder crest
-    this.createMenu25DBird(stoneX + 65, stoneY - 70, 2, 0.96, true);
+    // --- LIVE FEEDER CAMERA SYSTEM ---
+    // Left side feeder camera with a seed bowl where birds visit alone or with friends!
+    this.feederCam?.destroy();
+    this.feederCam = new MenuFeederCamera(this, 355, 395, 580, 505);
 
     // Floating ambient woodland motes / gentle forest spores
     for (let i = 0; i < 9; i++) {
@@ -441,6 +387,19 @@ export class MenuScene extends Phaser.Scene {
     this.createWoodlandButton(plateX - 128, bY, 'OPTIONS', 0x292524, 0x78716c, () => this.switchView('options'));
     this.createWoodlandButton(plateX, bY, 'LOGBOOK', 0x451a03, 0xb45309, () => this.switchView('logbook'));
     this.createWoodlandButton(plateX + 128, bY, 'WORLDS', 0x14532d, 0x22c55e, () => this.switchView('world_select'));
+    this.createWoodlandButton(plateX - 66, bY + 42, '🎲 ROGUELIKE', 0x7f1d1d, 0xf87171, () => {
+      playButtonClickSound();
+      this.scene.pause();
+      const ctrl = mountRor2Roguelike(() => {
+        delete (window as any).__ror2;
+        this.scene.resume();
+      });
+      (window as any).__ror2 = ctrl;
+    });
+    this.createWoodlandButton(plateX + 66, bY + 42, '🧪 TEST', 0x3b0764, 0xc084fc, () => {
+      playButtonClickSound();
+      this.scene.start('Aviary', { testSandbox: true, level: 1 });
+    });
   }
 
   /**
@@ -856,441 +815,24 @@ export class MenuScene extends Phaser.Scene {
   // VIEW 3: STAGE BRIEFING
   // =========================================================================
   private renderStageBriefing() {
-    const ws = getWorldAndStage(this.level);
-    const isWorld5 = ws.worldId === 5;
-    const unlocked = getUnlockedPets(this.maxUnlockedLevel);
-    const slots = 3;
-
-    // Ensure initial selection has reasonable defaults
-    if (isWorld5) {
-      this.chosen.clear();
-      PETS.slice(0, 20).forEach((p) => this.chosen.add(p.key));
-    } else if (this.chosen.size === 0 && unlocked.length > 0) {
-      for (let i = 0; i < Math.min(unlocked.length, slots); i++) {
-        this.chosen.add(unlocked[i].key);
-      }
-    }
-
-    // Outer Steampunk Brass Border & Rivets
-    const frameGfx = this.add.graphics();
-    frameGfx.lineStyle(6, 0x8d5c34, 1);
-    frameGfx.strokeRoundedRect(16, 16, W - 32, H - 32, 24);
-    frameGfx.lineStyle(2, 0xd4af37, 0.7);
-    frameGfx.strokeRoundedRect(22, 22, W - 44, H - 44, 20);
-
-    const drawRivet = (rx: number, ry: number) => {
-      frameGfx.fillStyle(0x451a03, 1);
-      frameGfx.fillCircle(rx, ry, 7);
-      frameGfx.fillStyle(0xd4af37, 1);
-      frameGfx.fillCircle(rx, ry, 5);
-      frameGfx.fillStyle(0xfffbeb, 0.9);
-      frameGfx.fillCircle(rx - 2, ry - 2, 2);
-    };
-    drawRivet(28, 28);
-    drawRivet(W - 28, 28);
-    drawRivet(28, H - 28);
-    drawRivet(W - 28, H - 28);
-    drawRivet(W / 2, 22);
-    drawRivet(W / 2, H - 22);
-
-    // Top Header: "CHOOSE YOUR PETS"
-    this.add.text(W / 2, 44, 'CHOOSE YOUR PETS', {
-      fontFamily: FONT,
-      fontSize: '40px',
-      fontStyle: 'bold',
-      color: '#ffd700',
-      stroke: '#3e1a05',
-      strokeThickness: 7,
-    }).setOrigin(0.5);
-
-    // Stage subtitle
-    this.add.text(W / 2, 78, `${ws.label}: ${ws.stage.name} • ${ws.world.name}`, {
-      fontFamily: FONT,
-      fontSize: '15px',
-      fontStyle: 'bold',
-      color: '#e2e8f0',
-      stroke: '#0f172a',
-      strokeThickness: 3,
-    }).setOrigin(0.5);
-
-    // Top-Right "MENU" Button
-    const menuBtn = this.add.container(W - 85, 46);
-    const mg = this.add.graphics();
-    mg.fillStyle(0x27170c, 0.95);
-    mg.fillRoundedRect(-50, -18, 100, 36, 18);
-    mg.lineStyle(2, 0xd97706, 1);
-    mg.strokeRoundedRect(-50, -18, 100, 36, 18);
-    const mtxt = this.add.text(0, 0, 'MENU', {
-      fontFamily: FONT,
-      fontSize: '16px',
-      fontStyle: 'bold',
-      color: '#ffd54f',
-    }).setOrigin(0.5);
-    menuBtn.add([mg, mtxt]);
-    menuBtn.setSize(100, 36).setInteractive({ useHandCursor: true });
-    menuBtn.on('pointerdown', () => this.switchView('main_menu'));
-    menuBtn.on('pointerover', () => {
-      mg.clear();
-      mg.fillStyle(0x3e2313, 0.98);
-      mg.fillRoundedRect(-50, -18, 100, 36, 18);
-      mg.lineStyle(2, 0xfde047, 1);
-      mg.strokeRoundedRect(-50, -18, 100, 36, 18);
+    const { showcase3D } = renderStagePetSelectUI(this, {
+      mode: 'briefing',
+      level: this.level,
+      maxUnlockedLevel: this.maxUnlockedLevel,
+      chosen: this.chosen,
+      onConfirm: (pets) => {
+        this.scene.stop('Aviary');
+        AviaryScene.suspendedGame = undefined;
+        patchSave({ suspendedSession: undefined });
+        this.scene.start('Aviary', { level: this.level, pets });
+      },
+      onMenu: () => this.switchView('main_menu'),
+      onStages: () => this.switchView('world_select'),
+      onPrevLevel: this.level > 1 ? () => this.switchView('stage_briefing', this.level - 1) : undefined,
+      onNextLevel: this.level < this.maxUnlockedLevel ? () => this.switchView('stage_briefing', this.level + 1) : undefined,
+      toast: (msg) => this.toast(msg),
     });
-    menuBtn.on('pointerout', () => {
-      mg.clear();
-      mg.fillStyle(0x27170c, 0.95);
-      mg.fillRoundedRect(-50, -18, 100, 36, 18);
-      mg.lineStyle(2, 0xd97706, 1);
-      mg.strokeRoundedRect(-50, -18, 100, 36, 18);
-    });
-
-    // Top-Left "STAGES" Button
-    const stageBtn = this.add.container(85, 46);
-    const sg = this.add.graphics();
-    sg.fillStyle(0x132a45, 0.95);
-    sg.fillRoundedRect(-50, -18, 100, 36, 18);
-    sg.lineStyle(2, 0x38bdf8, 1);
-    sg.strokeRoundedRect(-50, -18, 100, 36, 18);
-    const stxt = this.add.text(0, 0, 'STAGES', {
-      fontFamily: FONT,
-      fontSize: '15px',
-      fontStyle: 'bold',
-      color: '#7dd3fc',
-    }).setOrigin(0.5);
-    stageBtn.add([sg, stxt]);
-    stageBtn.setSize(100, 36).setInteractive({ useHandCursor: true });
-    stageBtn.on('pointerdown', () => this.switchView('world_select'));
-
-    // Navigation arrows between unlocked stages
-    if (this.level > 1) {
-      const prevBtn = this.add.text(W / 2 - 250, 78, '◀', { fontFamily: FONT, fontSize: '24px', fontStyle: 'bold', color: '#ffd54f' })
-        .setOrigin(0.5).setInteractive({ useHandCursor: true });
-      prevBtn.on('pointerdown', () => this.switchView('stage_briefing', this.level - 1));
-    }
-    if (this.level < this.maxUnlockedLevel) {
-      const nextBtn = this.add.text(W / 2 + 250, 78, '▶', { fontFamily: FONT, fontSize: '24px', fontStyle: 'bold', color: '#ffd54f' })
-        .setOrigin(0.5).setInteractive({ useHandCursor: true });
-      nextBtn.on('pointerdown', () => this.switchView('stage_briefing', this.level + 1));
-    }
-
-    // =======================================================================
-    // CENTRAL SHOWCASE DISPLAY BOX
-    // =======================================================================
-    const boxX = W / 2;
-    const boxY = 285;
-    const boxW = 520;
-    const boxH = 345;
-
-    const boxGfx = this.add.graphics();
-    // Drop shadow
-    boxGfx.fillStyle(0x000000, 0.45);
-    boxGfx.fillRoundedRect(boxX - boxW / 2 + 6, boxY - boxH / 2 + 8, boxW, boxH, 22);
-    // Outer brass frame
-    boxGfx.fillStyle(0x27170c, 0.97);
-    boxGfx.fillRoundedRect(boxX - boxW / 2, boxY - boxH / 2, boxW, boxH, 22);
-    boxGfx.lineStyle(4, 0x8d5c34, 1);
-    boxGfx.strokeRoundedRect(boxX - boxW / 2, boxY - boxH / 2, boxW, boxH, 22);
-    // Inner metallic groove
-    boxGfx.lineStyle(1.5, 0xd97706, 0.8);
-    boxGfx.strokeRoundedRect(boxX - boxW / 2 + 8, boxY - boxH / 2 + 8, boxW - 16, boxH - 16, 16);
-
-    // Corner rivets on showcase box
-    drawRivet(boxX - boxW / 2 + 18, boxY - boxH / 2 + 18);
-    drawRivet(boxX + boxW / 2 - 18, boxY - boxH / 2 + 18);
-    drawRivet(boxX - boxW / 2 + 18, boxY + boxH / 2 - 18);
-    drawRivet(boxX + boxW / 2 - 18, boxY + boxH / 2 - 18);
-
-    // Dynamic Top Prompt Text
-    const promptText = this.add.text(boxX, boxY - boxH / 2 + 28, '', {
-      fontFamily: FONT,
-      fontSize: isWorld5 ? '15px' : '17px',
-      fontStyle: 'bold',
-      color: '#fef08a',
-      stroke: '#451a03',
-      strokeThickness: 3,
-      align: 'center',
-    }).setOrigin(0.5);
-
-    // Large Animated Pet Preview in Showcase
-    const previewContainer = this.add.container(boxX, boxY - 55);
-    const previewImg = this.add.image(0, 0, 'pet_hedgehog').setScale(1.45);
-    previewContainer.add(previewImg);
-    this.tweens.add({
-      targets: previewContainer,
-      y: boxY - 65,
-      duration: 1000,
-      yoyo: true,
-      repeat: -1,
-      ease: 'Sine.easeInOut',
-    });
-
-    // Pet Name
-    const nameText = this.add.text(boxX, boxY + 18, '', {
-      fontFamily: FONT,
-      fontSize: '22px',
-      fontStyle: 'bold',
-      color: '#ffffff',
-      stroke: '#27170c',
-      strokeThickness: 4,
-    }).setOrigin(0.5);
-
-    // Pet Role
-    const roleText = this.add.text(boxX, boxY + 44, '', {
-      fontFamily: FONT,
-      fontSize: '13px',
-      fontStyle: 'bold',
-      color: '#fbbf24',
-    }).setOrigin(0.5);
-
-    // Pet Description
-    const descText = this.add.text(boxX, boxY + 76, '', {
-      fontFamily: FONT,
-      fontSize: '12px',
-      color: '#f3e8d9',
-      align: 'center',
-      wordWrap: { width: boxW - 60 },
-    }).setOrigin(0.5);
-
-    // "CLICK HERE TO CONTINUE" Button
-    const contBtn = this.add.container(boxX, boxY + boxH / 2 - 38);
-    const bgCont = this.add.graphics();
-    const btnW = 320;
-    const btnH = 48;
-    const drawContBtn = (hover: boolean) => {
-      bgCont.clear();
-      // Drop shadow
-      bgCont.fillStyle(0x000000, 0.4);
-      bgCont.fillRoundedRect(-btnW / 2 + 2, -btnH / 2 + 4, btnW, btnH, 24);
-      // Magenta/purple base
-      const col = isWorld5 ? (hover ? 0x16a34a : 0x15803d) : (hover ? 0xc026d3 : 0xa21caf);
-      bgCont.fillStyle(col, 1);
-      bgCont.fillRoundedRect(-btnW / 2, -btnH / 2, btnW, btnH, 24);
-      // Beveled golden border
-      bgCont.lineStyle(3, hover ? 0xfff08a : 0xfde047, 1);
-      bgCont.strokeRoundedRect(-btnW / 2, -btnH / 2, btnW, btnH, 24);
-      // Inner highlight
-      bgCont.lineStyle(1.5, 0xffffff, hover ? 0.6 : 0.35);
-      bgCont.strokeRoundedRect(-btnW / 2 + 3, -btnH / 2 + 3, btnW - 6, (btnH - 6) / 2, 20);
-    };
-    drawContBtn(false);
-
-    const contLabel = isWorld5
-      ? 'COMMENCE FINAL SHOWDOWN!'
-      : this.level === 1 && unlocked.length === 0
-      ? 'START WORLD 1-1'
-      : 'CLICK HERE TO CONTINUE';
-
-    const contTxt = this.add.text(0, 0, contLabel, {
-      fontFamily: FONT,
-      fontSize: isWorld5 ? '16px' : '17px',
-      fontStyle: 'bold',
-      color: '#fef08a',
-      stroke: '#4a044e',
-      strokeThickness: 4,
-    }).setOrigin(0.5);
-
-    contBtn.add([bgCont, contTxt]);
-    contBtn.setSize(btnW, btnH).setInteractive({ useHandCursor: true });
-    contBtn.on('pointerover', () => drawContBtn(true));
-    contBtn.on('pointerout', () => drawContBtn(false));
-    contBtn.on('pointerdown', () => {
-      playButtonClickSound();
-      this.scene.stop('Aviary');
-      AviaryScene.suspendedGame = undefined;
-      patchSave({ suspendedSession: undefined });
-      this.scene.start('Aviary', { level: this.level, pets: [...this.chosen] });
-    });
-    this.tweens.add({ targets: contBtn, scale: 1.04, duration: 800, yoyo: true, repeat: -1 });
-
-    // Function to update showcase display
-    const updateShowcase = (petDef: (typeof PETS)[0], _isHover = false) => {
-      const isUnlocked = this.maxUnlockedLevel > petDef.stageReq;
-      previewImg.setTexture('pet_' + petDef.key);
-      if (isUnlocked) {
-        previewImg.clearTint();
-        previewImg.setAlpha(1.0);
-        nameText.setText(petDef.name);
-        roleText.setText(`${petDef.role} (${petDef.stageLabel})`);
-        descText.setText(petDef.desc);
-      } else {
-        previewImg.setTint(0x334155);
-        previewImg.setAlpha(0.65);
-        nameText.setText(`${petDef.name} (LOCKED)`);
-        roleText.setText(`Unlocks in Stage ${petDef.stageLabel}`);
-        descText.setText(`Complete Stage ${petDef.stageLabel} to rescue ${petDef.name} the ${petDef.role}!`);
-      }
-
-      // Update prompt
-      if (isWorld5) {
-        promptText.setText('🦖 ALL 20 COMPANIONS ASSEMBLED TO BATTLE TITANORAPTOR! 🦖');
-      } else if (this.level === 1 && unlocked.length === 0) {
-        promptText.setText('Feed sparrows, harvest coins, and rescue companions!');
-      } else {
-        const remaining = slots - this.chosen.size;
-        if (remaining > 0) {
-          promptText.setText(`Choose ${remaining} more pet${remaining === 1 ? '' : 's'}...`);
-        } else {
-          promptText.setText('Click on pets to add or remove them');
-        }
-      }
-    };
-
-    // Default showcase preview
-    const defaultPet = unlocked[0] ?? PETS[0];
-    updateShowcase(defaultPet);
-
-    // =======================================================================
-    // 24 OVAL FRAMES LAYOUT (10 LEFT, 10 RIGHT, 4 CENTER-BOTTOM)
-    // =======================================================================
-    const ovalPositions: { x: number; y: number }[] = [];
-
-    // Left side: 10 frames (2 cols x 5 rows)
-    const leftCols = [140, 260];
-    const sideRows = [160, 268, 376, 484, 592];
-    for (let r = 0; r < 5; r++) {
-      for (let c = 0; c < 2; c++) {
-        ovalPositions.push({ x: leftCols[c], y: sideRows[r] });
-      }
-    }
-
-    // Right side: 10 frames (2 cols x 5 rows)
-    const rightCols = [1020, 1140];
-    for (let r = 0; r < 5; r++) {
-      for (let c = 0; c < 2; c++) {
-        ovalPositions.push({ x: rightCols[c], y: sideRows[r] });
-      }
-    }
-
-    // Center bottom: 4 frames (2 cols x 2 rows)
-    const centerCols = [580, 700];
-    const centerRows = [515, 620];
-    for (let r = 0; r < 2; r++) {
-      for (let c = 0; c < 2; c++) {
-        ovalPositions.push({ x: centerCols[c], y: centerRows[r] });
-      }
-    }
-
-    // Create 24 frames
-    const refreshFns: (() => void)[] = [];
-    const rx = 44;
-    const ry = 48;
-
-    PETS.forEach((pet, idx) => {
-      const pos = ovalPositions[idx];
-      if (!pos) return;
-
-      const isUnlocked = this.maxUnlockedLevel > pet.stageReq;
-      const frameContainer = this.add.container(pos.x, pos.y);
-      const fg = this.add.graphics();
-      const petIcon = this.add.image(0, -4, 'pet_' + pet.key).setScale(0.72);
-      if (!isUnlocked) {
-        petIcon.setTint(0x334155);
-        petIcon.setAlpha(0.45);
-      }
-
-      // Checkmark icon for selected pets
-      const checkBg = this.add.graphics();
-      const checkTxt = this.add.text(rx - 14, -ry + 10, '✓', {
-        fontFamily: FONT,
-        fontSize: '15px',
-        fontStyle: 'bold',
-        color: '#4ade80',
-        stroke: '#14532d',
-        strokeThickness: 3,
-      }).setOrigin(0.5);
-
-      // Lock icon if locked
-      const lockTxt = !isUnlocked
-        ? this.add.text(0, -4, '🔒', { fontSize: '20px' }).setOrigin(0.5)
-        : undefined;
-
-      // Stage label underneath
-      const labelTxt = this.add.text(0, ry - 14, isUnlocked ? pet.name : pet.stageLabel, {
-        fontFamily: FONT,
-        fontSize: '10px',
-        fontStyle: 'bold',
-        color: isUnlocked ? '#ffd54f' : '#64748b',
-      }).setOrigin(0.5);
-
-      frameContainer.add([fg, petIcon]);
-      if (lockTxt) frameContainer.add(lockTxt);
-      frameContainer.add([checkBg, checkTxt, labelTxt]);
-
-      const redraw = (hovered = false) => {
-        fg.clear();
-        checkBg.clear();
-        const isSelected = this.chosen.has(pet.key);
-
-        // 1. Drop shadow
-        fg.fillStyle(0x000000, 0.4);
-        fg.fillEllipse(3, 4, rx * 2, ry * 2);
-
-        // 2. Portal backdrop
-        fg.fillStyle(isUnlocked ? (isSelected ? 0x1e293b : 0x0c1929) : 0x050a12, 1);
-        fg.fillEllipse(0, 0, (rx - 4) * 2, (ry - 4) * 2);
-
-        // 3. Brass Oval Rim
-        const rimColor = isSelected ? 0x38bdf8 : hovered && isUnlocked ? 0xfde047 : 0xb8860b;
-        fg.lineStyle(isSelected ? 4 : 3, rimColor, 1);
-        fg.strokeEllipse(0, 0, (rx - 2) * 2, (ry - 2) * 2);
-
-        // 4. Glowing halo if selected
-        if (isSelected) {
-          fg.lineStyle(2, 0x00f0ff, 0.9);
-          fg.strokeEllipse(0, 0, rx * 2 + 4, ry * 2 + 4);
-          checkBg.fillStyle(0x14532d, 1);
-          checkBg.fillCircle(rx - 14, -ry + 10, 10);
-          checkBg.lineStyle(1.5, 0x4ade80, 1);
-          checkBg.strokeCircle(rx - 14, -ry + 10, 10);
-          checkTxt.setVisible(true);
-        } else {
-          checkTxt.setVisible(false);
-        }
-      };
-
-      redraw();
-      refreshFns.push(redraw);
-
-      // Interactions
-      frameContainer.setSize(rx * 2, ry * 2).setInteractive({ useHandCursor: isUnlocked });
-
-      frameContainer.on('pointerover', () => {
-        redraw(true);
-        updateShowcase(pet, true);
-        if (isUnlocked) {
-          this.tweens.add({ targets: frameContainer, scale: 1.08, duration: 120 });
-        }
-      });
-
-      frameContainer.on('pointerout', () => {
-        redraw(false);
-        this.tweens.add({ targets: frameContainer, scale: 1.0, duration: 120 });
-      });
-
-      frameContainer.on('pointerdown', () => {
-        if (!isUnlocked) {
-          this.toast(`Rescue ${pet.name} by clearing Stage ${pet.stageLabel}!`);
-          return;
-        }
-        if (isWorld5) {
-          this.toast('All 20 companions fight together against Titanoraptor!');
-          return;
-        }
-
-        playButtonClickSound();
-        if (this.chosen.has(pet.key)) {
-          this.chosen.delete(pet.key);
-        } else {
-          if (this.chosen.size < slots) {
-            this.chosen.add(pet.key);
-          } else {
-            this.toast(`Maximum ${slots} companions chosen! Click one to remove.`);
-          }
-        }
-        refreshFns.forEach((fn) => fn());
-        updateShowcase(pet);
-      });
-    });
+    this.petShowcase3D = showcase3D;
   }
 
   // =========================================================================
@@ -1346,15 +888,18 @@ export class MenuScene extends Phaser.Scene {
         rg.lineStyle(1.5, isUnlocked ? 0x9333ea : 0x443026, 1);
         rg.strokeRoundedRect(-rw / 2, -rh / 2, rw, rh, 10);
 
-        const icon = this.add.image(-rw / 2 + 28, 0, 'pet_' + pet.key).setScale(0.52);
+        const icon = this.add.image(-rw / 2 + 28, 0, 'pet_' + pet.key);
+        const natMax = Math.max(icon.width || 40, icon.height || 40);
+        icon.setScale(Math.min(0.54, 34 / natMax));
         if (!isUnlocked) icon.setTint(0x333333);
 
         const pName = this.add.text(-rw / 2 + 58, -24, pet.name, {
           fontFamily: FONT,
-          fontSize: '14px',
+          fontSize: '13px',
           fontStyle: 'bold',
           color: isUnlocked ? '#ffffff' : '#715d50',
         });
+        if (pName.width > rw - 66) pName.setScale((rw - 66) / pName.width);
 
         const pRole = this.add.text(-rw / 2 + 58, -7, `${pet.role} (${pet.stageLabel})`, {
           fontFamily: FONT,
@@ -1362,6 +907,7 @@ export class MenuScene extends Phaser.Scene {
           fontStyle: 'bold',
           color: isUnlocked ? '#facc15' : '#57453a',
         });
+        if (pRole.width > rw - 66) pRole.setScale((rw - 66) / pRole.width);
 
         const pDesc = this.add.text(-rw / 2 + 58, 8, pet.desc, {
           fontFamily: FONT,
@@ -1417,7 +963,7 @@ export class MenuScene extends Phaser.Scene {
       { t: '🌱  Feeding Birds:', d: 'Click the sky to drop seeds. Birds eat and grow through 4 life stages.' },
       { t: '🪙  Collecting Coins:', d: 'Hover your cursor over coins, diamonds, and solar embers to harvest them.' },
       { t: '🎯  Slingshot Defense:', d: 'Tap invading Hawks, Crows, and Wyverns with your Slingshot before they hurt your flock!' },
-      { t: '✨  Ecosystem Synergy:', d: 'Mama Doves hatch free chicks, Piranhas hunt chicks for diamonds, and the Sacred Pyre rebirths Phoenixes.' },
+      { t: '✨  Ecosystem Synergy:', d: 'Mama Songbirds hatch free chicks, Piranhas hunt chicks for diamonds, and the Sacred Pyre rebirths Phoenixes.' },
       { t: '💎  My Aviary & Secrets:', d: 'Spend gems in the daily rotating Pet Store, name your birds special secret names, and relax!' },
     ];
 
@@ -1605,6 +1151,8 @@ export class MenuScene extends Phaser.Scene {
   // SHARED UI HELPERS
   // =========================================================================
   private switchView(view: MenuView, level?: number) {
+    this.feederCam?.destroy();
+    this.feederCam = undefined;
     this.scene.restart({ view, level: level ?? this.level });
   }
 
@@ -1680,40 +1228,35 @@ export class MenuScene extends Phaser.Scene {
     }).setOrigin(0.5);
   }
 
+  update(_time: number, delta: number) {
+    const dt = Math.min(delta / 1000, 0.08);
+    this.mascot3D?.update(dt);
+    this.feederCam?.update(dt);
+    this.petShowcase3D?.update(dt);
+  }
+
   private createMenu25DBird(x: number, y: number, stage: number, scale = 0.8, isKing = false) {
+    if (this.view === 'main_menu' && !this.mascot3D) {
+      this.mascot3D = new MenuMascot3D(this, x, y - 16, scale * 0.65, isKing);
+      return this.add.container(x, y);
+    }
+
     const s = Math.min(2, Math.max(0, stage));
     const bodyKey = this.textures.exists(`bird_sparrow_${s}`) ? `bird_sparrow_${s}` : 'bird_sparrow';
-    const wingKey = this.textures.exists(`wing_sparrow_${s}`) ? `wing_sparrow_${s}` : 'wing_sparrow';
-
-    const wingX = s === 0 ? -4 : s === 1 ? -6 : -8;
-    const wingY = s === 0 ? 3 : s === 1 ? 4 : 5;
 
     // Contact ground shadow
     this.add.ellipse(x, y + 42 * scale, 50 * scale, 16 * scale, 0x050e1c, 0.22);
 
-    // Rig container
+    // Rig container using 3D studio portrait
     const c = this.add.container(x, y).setScale(scale);
-
-    // Body & Wing
     const body = this.add.image(0, 0, bodyKey);
-    const wing = this.add.image(wingX, wingY, wingKey).setOrigin(0.78, 0.5);
-
-    c.add([body, wing]);
+    c.add([body]);
 
     if (isKing) {
       const crown = this.add.image(2, -34, 'crown').setScale(0.85).setRotation(0.2);
       c.add(crown);
     }
 
-    // Buttery smooth 60 FPS tweens for wings & body
-    this.tweens.add({
-      targets: wing,
-      angle: { from: -22, to: 22 },
-      duration: s === 0 ? 190 : s === 1 ? 240 : 290,
-      yoyo: true,
-      repeat: -1,
-      ease: 'Sine.easeInOut',
-    });
     this.tweens.add({
       targets: c,
       y: y - 8,

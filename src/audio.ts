@@ -444,6 +444,46 @@ export function playCoinCollectSound() {
   });
 }
 
+/** Playful Stick Bug Click & Dance Sound */
+export function playStickBugClickSound() {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  // 1. Woody marimba knock pop
+  const woodNotes = [440, 660, 880];
+  woodNotes.forEach((freq, idx) => {
+    const delay = idx * 0.045;
+    const osc = c.createOscillator();
+    const gain = c.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now + delay);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.7, now + delay + 0.08);
+
+    gain.gain.setValueAtTime(0.16, now + delay);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.09);
+
+    osc.connect(gain);
+    gain.connect(sfxGainNode!);
+    osc.start(now + delay);
+    osc.stop(now + delay + 0.1);
+  });
+
+  // 2. Rising cartoon slide peep
+  const peepOsc = c.createOscillator();
+  const peepGain = c.createGain();
+  peepOsc.type = 'sine';
+  peepOsc.frequency.setValueAtTime(800, now + 0.14);
+  peepOsc.frequency.exponentialRampToValueAtTime(1400, now + 0.28);
+  peepGain.gain.setValueAtTime(0.12, now + 0.14);
+  peepGain.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
+  peepOsc.connect(peepGain);
+  peepGain.connect(sfxGainNode!);
+  peepOsc.start(now + 0.14);
+  peepOsc.stop(now + 0.32);
+}
+
 /** Gem & Rare Treasure Shimmer Chime */
 export function playGemCollectSound() {
   if (!isSoundEnabled) return;
@@ -497,6 +537,73 @@ export function playEggDropSound() {
  * Natural Bird Chirping & Songbird Melodic Trills
  * Uses frequency-modulated sine/triangle waves for realistic avian syrinx acoustics
  */
+export function playSpeciesBirdSound(speciesKey: string, volumeScale = 0.5) {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  if (speciesKey === 'crow') {
+    // Raspy backyard crow double-caw
+    [0, 0.18].forEach((off) => {
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(410, now + off);
+      osc.frequency.exponentialRampToValueAtTime(270, now + off + 0.12);
+      gain.gain.setValueAtTime(0.001, now + off);
+      gain.gain.linearRampToValueAtTime(0.09 * volumeScale, now + off + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + off + 0.13);
+      osc.connect(gain);
+      gain.connect(sfxGainNode!);
+      osc.start(now + off);
+      osc.stop(now + off + 0.14);
+    });
+  } else if (speciesKey === 'owl') {
+    // Warm pygmy owl double hoot
+    [0, 0.24].forEach((off, idx) => {
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = 'sine';
+      const f = idx === 0 ? 440 : 370;
+      osc.frequency.setValueAtTime(f, now + off);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.88, now + off + 0.16);
+      gain.gain.setValueAtTime(0.001, now + off);
+      gain.gain.linearRampToValueAtTime(0.14 * volumeScale, now + off + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + off + 0.18);
+      osc.connect(gain);
+      gain.connect(sfxGainNode!);
+      osc.start(now + off);
+      osc.stop(now + off + 0.19);
+    });
+  } else if (speciesKey === 'toucan') {
+    // Tropical resonant toucan clack-croak
+    [0, 0.13].forEach((off, idx) => {
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = 'triangle';
+      const f = idx === 0 ? 780 : 640;
+      osc.frequency.setValueAtTime(f, now + off);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.65, now + off + 0.09);
+      gain.gain.setValueAtTime(0.001, now + off);
+      gain.gain.linearRampToValueAtTime(0.13 * volumeScale, now + off + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + off + 0.1);
+      osc.connect(gain);
+      gain.connect(sfxGainNode!);
+      osc.start(now + off);
+      osc.stop(now + off + 0.11);
+    });
+  } else if (speciesKey === 'canary') {
+    playBirdChirpSound('trill', volumeScale * 1.1);
+  } else if (speciesKey === 'nightingale') {
+    playBirdChirpSound('warble', volumeScale * 1.05);
+  } else if (speciesKey === 'mama') {
+    playBirdChirpSound('happy', volumeScale);
+  } else {
+    playBirdChirpSound('peep', volumeScale);
+  }
+}
+
 export function playBirdChirpSound(style: 'peep' | 'chirp' | 'trill' | 'warble' | 'happy' = 'chirp', volumeScale = 1.0) {
   if (!isSoundEnabled) return;
   const c = getAudioContext();
@@ -672,6 +779,39 @@ export function playHungryChirpSound() {
   osc.stop(now + 0.1);
 }
 
+/** Sad Descending Chirp / Squawk When a Bird Dies */
+export function playBirdDeathSound(cause: 'eaten' | 'starved' = 'starved') {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  const osc = c.createOscillator();
+  const gain = c.createGain();
+
+  if (cause === 'starved') {
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1080, now);
+    osc.frequency.exponentialRampToValueAtTime(420, now + 0.34);
+    gain.gain.setValueAtTime(0.11, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    osc.connect(gain);
+    gain.connect(sfxGainNode);
+    osc.start(now);
+    osc.stop(now + 0.36);
+  } else {
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(920, now);
+    osc.frequency.exponentialRampToValueAtTime(260, now + 0.18);
+    gain.gain.setValueAtTime(0.13, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    osc.connect(gain);
+    gain.connect(sfxGainNode);
+    osc.start(now);
+    osc.stop(now + 0.2);
+  }
+}
+
 /** Shop Purchase "Cha-Ching" Cash Clink */
 export function playShopBuySound() {
   if (!isSoundEnabled) return;
@@ -718,8 +858,69 @@ export function playShopErrorSound() {
     osc.connect(gain);
     gain.connect(sfxGainNode!);
     osc.start(now + delay);
-    osc.stop(now + delay + 0.09);
+    osc.stop(now + delay + 0.1);
   });
+}
+
+/** Soft gentle nudge / bump sound between solid entities */
+export function playEntityBumpSound() {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  const osc = c.createOscillator();
+  const gain = c.createGain();
+
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(320, now);
+  osc.frequency.exponentialRampToValueAtTime(210, now + 0.08);
+
+  gain.gain.setValueAtTime(0.09, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+
+  osc.connect(gain);
+  gain.connect(sfxGainNode);
+  osc.start(now);
+  osc.stop(now + 0.09);
+}
+
+/** Playful cartoon bonk / knockdown sound when stronger entity bumps weaker entity */
+export function playEntityBonkSound() {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  // 1. Playful hollow wooden bonk
+  const osc1 = c.createOscillator();
+  const gain1 = c.createGain();
+  osc1.type = 'triangle';
+  osc1.frequency.setValueAtTime(460, now);
+  osc1.frequency.exponentialRampToValueAtTime(160, now + 0.14);
+
+  gain1.gain.setValueAtTime(0.15, now);
+  gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+
+  osc1.connect(gain1);
+  gain1.connect(sfxGainNode);
+  osc1.start(now);
+  osc1.stop(now + 0.15);
+
+  // 2. High harmonic ping
+  const osc2 = c.createOscillator();
+  const gain2 = c.createGain();
+  osc2.type = 'sine';
+  osc2.frequency.setValueAtTime(640, now);
+  osc2.frequency.exponentialRampToValueAtTime(380, now + 0.08);
+
+  gain2.gain.setValueAtTime(0.08, now);
+  gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+
+  osc2.connect(gain2);
+  gain2.connect(sfxGainNode);
+  osc2.start(now);
+  osc2.stop(now + 0.09);
 }
 
 /** Deep Resonant Egg Piece Purchase Chime */
@@ -1078,5 +1279,68 @@ export function playAchievementSound() {
     gain.connect(sfxGainNode!);
     osc.start(now + delay);
     osc.stop(now + delay + 0.3);
+  });
+}
+
+/** Resonating temporal time-dilation bullet-time sound for Mossy the Snail */
+export function playChronoSlowSound() {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  // Deep descending pitch warp
+  const osc = c.createOscillator();
+  const gain = c.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(440, now);
+  osc.frequency.exponentialRampToValueAtTime(110, now + 0.55);
+
+  gain.gain.setValueAtTime(0.24, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+
+  osc.connect(gain);
+  gain.connect(sfxGainNode!);
+  osc.start(now);
+  osc.stop(now + 0.7);
+
+  // Shimmering temporal bell harmonics
+  [587.33, 880.0, 1174.66].forEach((f, i) => {
+    const bOsc = c.createOscillator();
+    const bGain = c.createGain();
+    bOsc.type = 'triangle';
+    bOsc.frequency.setValueAtTime(f, now + 0.04 * i);
+    bOsc.frequency.exponentialRampToValueAtTime(f * 0.5, now + 0.5);
+
+    bGain.gain.setValueAtTime(0.08, now + 0.04 * i);
+    bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+
+    bOsc.connect(bGain);
+    bGain.connect(sfxGainNode!);
+    bOsc.start(now + 0.04 * i);
+    bOsc.stop(now + 0.5);
+  });
+}
+
+/** Gentle ascending crystal chime when normal time resumes */
+export function playChronoResumeSound() {
+  if (!isSoundEnabled) return;
+  const c = getAudioContext();
+  if (!c || !sfxGainNode) return;
+  const now = c.currentTime;
+
+  [220, 330, 440, 660].forEach((freq, i) => {
+    const osc = c.createOscillator();
+    const gain = c.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now + i * 0.05);
+
+    gain.gain.setValueAtTime(0.08, now + i * 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.05 + 0.25);
+
+    osc.connect(gain);
+    gain.connect(sfxGainNode!);
+    osc.start(now + i * 0.05);
+    osc.stop(now + i * 0.05 + 0.28);
   });
 }

@@ -2,15 +2,19 @@
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>Real 3D Songbird — proof of concept</title>
+  <title>Real 3D Songbird</title>
   <style>
-    html, body { margin: 0; height: 100%; background: linear-gradient(#7ec8f5, #d9f1ff 60%, #5a9b4a 60%); overflow: hidden; font-family: sans-serif; }
+    html, body { margin: 0; height: 100%; background: linear-gradient(#8fd3f7, #e4f6ff 62%, #7fb86a 62%); overflow: hidden; font-family: 'Trebuchet MS', sans-serif; }
     canvas { display: block; width: 100vw; height: 100vh; }
-    #hud { position: fixed; top: 12px; left: 12px; color: #fff; text-shadow: 0 1px 3px #000; font-size: 14px; }
+    #hud { position: fixed; top: 12px; left: 14px; color: #fff; text-shadow: 0 1px 3px #000; font-size: 14px; }
+    #ui { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    #ui button { font: inherit; font-size: 15px; padding: 10px 16px; border-radius: 12px; border: 2px solid #7a4a1e; background: #ffeec2; color: #4a2a0c; cursor: pointer; box-shadow: 0 3px 0 #7a4a1e; }
+    #ui button:active { transform: translateY(2px); box-shadow: 0 1px 0 #7a4a1e; }
   </style>
 </head>
 <body>
-  <div id="hud">Real Three.js songbird · drag to orbit · scroll to zoom · auto-turns · wings flap</div>
+  <div id="hud">Drag to orbit · scroll to zoom · he blinks, looks around, chirps and hops on his own</div>
+  <div id="ui"></div>
   <script type="module" src="/src/bird3d_viewer.ts"></script>
 </body>
 </html>

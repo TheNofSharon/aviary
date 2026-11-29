@@ -1,4 +1,12 @@
 import Phaser from 'phaser';
+import {
+  RoguelikeRunState,
+  RelicDef,
+  createRoguelikeState,
+  pickRelicChoices,
+  getBestRoguelikeFloor,
+  saveBestRoguelikeFloor,
+} from './roguelike';
 import { drawBranchLeaves, drawTreeCrownFront, drawStandaloneLeafCluster, renderWholeTreeStructure } from './BranchFoliage';
 import { makeTextures } from './art';
 import {
@@ -14,6 +22,7 @@ import {
   playPettingSound,
   playBirdEvolveSound,
   playHungryChirpSound,
+  playBirdDeathSound,
   playShopBuySound,
   playShopErrorSound,
   playEggPieceSound,
@@ -23,9 +32,23 @@ import {
   playPredatorDefeatedSound,
   playMissileExplosionSound,
   playButtonClickSound,
+  playChronoSlowSound,
+  playChronoResumeSound,
+  playStickBugClickSound,
+  playEntityBumpSound,
+  playEntityBonkSound,
 } from './audio';
 import { unlockAchievement } from './achievements';
 import { LogbookUI } from './LogbookUI';
+import {
+  ShopHabitatRenderer,
+  CompanionPlayground3D,
+  PetShowcase3D,
+  getHabitatKindForKey,
+  type ShopHabitatSlot,
+} from './ShopHabitat3D';
+import { renderStagePetSelectUI } from './StagePetSelectUI';
+import { getActivePetSynergies, evaluateFlockSynergies } from './synergies';
 import {
   BIRD_CATALOGUE,
   BirdColorVariant,
@@ -59,21 +82,24 @@ import {
   getDefaultLevelDesign,
   TreeDef,
   BranchDef,
+  getTrunkEdgeAtY,
 } from './LevelDesignData';
 import { LevelDesigner } from './LevelDesigner';
+import { Stage3D } from './Stage3D';
+import { TestSandboxUI } from './TestSandboxUI';
 
 export const W = 1280;
 export const H = 720;
 const BAR_Y = 626; // top of toolbar
 const FONT = 'Trebuchet MS, Verdana, sans-serif';
 
-const STAGE_SCALE = [0.75, 0.88, 1.02, 1.10];
+const STAGE_SCALE = [0.65, 0.78, 0.92, 1.02];
 const STAGE_COIN = [0, 10, 25, 80];
 const STAGE_UNITS = [4, 10, 20]; // total food units needed to reach stage 1, 2, 3
 const MAX_BIRDS = 999;
 const FOOD_COST = 5;
-const FOOD_FILL = [55, 75, 100];
-const FOOD_TEX = ['seed', 'corn', 'berry'];
+const FOOD_FILL = [45, 75, 100];
+const FOOD_TEX = ['crumb', 'seed', 'grub_leaf'];
 const QUALITY_COST = [150, 250];
 const QUANTITY_COST = [100, 150, 250, 400];
 
@@ -82,6 +108,47 @@ export const WEAPON_NAMES = ['Wooden Stick', 'Slingshot', 'Hunting Bow', 'Rifle 
 export const WEAPON_TEX = ['weapon_stick', 'weapon_slingshot', 'weapon_bow', 'weapon_rifle', 'weapon_laser'];
 export const WEAPON_COST = [150, 350, 800, 1800];
 export const WEAPON_DMG = [1, 2, 4, 7, 12];
+
+export function evaluateBranchPoint(
+  branch: BranchDef,
+  u: number, // 0 = socket, 1 = tip
+  allBranches?: BranchDef[]
+): { x: number; y: number; angle: number } {
+  let startX = branch.from[0];
+  let startY = branch.from[1];
+
+  if (
+    branch.parentBranchIndex !== undefined &&
+    allBranches &&
+    allBranches[branch.parentBranchIndex] &&
+    branch.parentBranchIndex !== allBranches.indexOf(branch)
+  ) {
+    const parentPt = evaluateBranchPoint(allBranches[branch.parentBranchIndex], branch.tSocket ?? 0.6, allBranches);
+    startX = parentPt.x;
+    startY = parentPt.y;
+  }
+
+  const endX = branch.x;
+  const endY = branch.y + 4;
+  const dx = endX - startX;
+  const dy = endY - startY;
+  const len = Math.hypot(dx, dy) || 1;
+  const cOff = branch.curve ?? 0;
+  const midX = (startX + endX) / 2 - (dy / len) * cOff;
+  const midY = (startY + endY) / 2 - 8 + (dx / len) * cOff;
+
+  // Quadratic Bezier: B(u) = (1-u)^2 * P0 + 2(1-u)u * P1 + u^2 * P2
+  const oneMinusU = 1 - u;
+  const x = oneMinusU * oneMinusU * startX + 2 * oneMinusU * u * midX + u * u * endX;
+  const y = oneMinusU * oneMinusU * startY + 2 * oneMinusU * u * midY + u * u * endY;
+
+  // Tangent derivative: B'(u) = 2(1-u)(mid - start) + 2u(end - mid)
+  const dxdt = 2 * oneMinusU * (midX - startX) + 2 * u * (endX - midX);
+  const dydt = 2 * oneMinusU * (midY - startY) + 2 * u * (endY - midY);
+  const angle = Math.atan2(dydt, dxdt);
+
+  return { x, y, angle };
+}
 
 interface Spot {
   x: number;
@@ -97,6 +164,7 @@ interface Spot {
   nestGfx?: Phaser.GameObjects.Graphics;
   nestImg?: Phaser.GameObjects.Image;
   nestRaidCooldown?: number;
+  mamaExclusive?: boolean;
 }
 
 interface Food {
@@ -107,7 +175,10 @@ interface Food {
   life: number;
   groundY: number;
   eaten: boolean;
+  texKey?: string;
+  isDandelionGrub?: boolean;
   spinAngle?: number;
+  spinRate?: number;
   isCinderAcorn?: boolean;
   isPetFood?: boolean;
   vy?: number;
@@ -135,6 +206,14 @@ interface Missile {
   destroyed: boolean;
 }
 
+export interface SilkProjectile {
+  img: Phaser.GameObjects.Image;
+  vx: number;
+  vy: number;
+  targetBird?: Bird;
+  life: number;
+}
+
 function makeFlyer(scene: Phaser.Scene, key: string, x: number, y: number, depth: number, stage = 2) {
   const s = Math.min(2, Math.max(0, stage));
   const bodyKey = scene.textures.exists(`bird_${key}_${s}`) ? `bird_${key}_${s}` : `bird_${key}`;
@@ -158,7 +237,7 @@ function makeFlyer(scene: Phaser.Scene, key: string, x: number, y: number, depth
 }
 
 // ---------------------------------------------------------------- birds
-type BirdState = 'wander' | 'seek' | 'toSpot' | 'rest' | 'fetchTwig' | 'buildNest';
+type BirdState = 'wander' | 'seek' | 'toSpot' | 'rest' | 'fetchTwig' | 'buildNest' | 'groundForage' | 'tumble' | 'shakeOff' | 'tangled';
 
 export class Bird {
   spr: Phaser.GameObjects.Container;
@@ -179,6 +258,8 @@ export class Bird {
   metabolism = 0.88 + Math.random() * 0.24;
   sick = 0;
   dead = false;
+  hornetStings = 0;
+  poisonTimer = 0;
   coinT: number;
   layT = 20;
   songT = 14 + Math.random() * 8;
@@ -196,6 +277,29 @@ export class Bird {
   parent?: Bird;
   phase = Math.random() * 10;
 
+  // Knockdown & solid collision bump physics
+  tumbleVx = 0;
+  tumbleVy = 0;
+  tumbleRot = 0;
+  tumbleTime = 0;
+  shakeOffTimer = 0;
+  knockdownCooldown = 0;
+  tangledTimer = 0;
+  silkCocoonImg?: Phaser.GameObjects.Image;
+
+  // Ground foraging and hopping behavior
+  groundTimer = 0;
+  groundTargetY = 600;
+  isHopping = false;
+  hopProgress = 0;
+  hopDuration = 0.24;
+  hopStartX = 0;
+  hopTargetX = 0;
+  hopCooldown = 0.2;
+  peckTimer = 0;
+  isPecking = false;
+  peckProgress = 0;
+
   name = '';
   easterEgg: string | null = null;
   accessory?: Phaser.GameObjects.Image;
@@ -212,6 +316,25 @@ export class Bird {
   tailTwitchTimer = 2 + Math.random() * 4;
   bubbleT = 8 + Math.random() * 8;
   loopT = 0;
+  chamSurface: 'branch' | 'trunk' | 'ground' = 'branch';
+  chamTreeIdx = 0;
+  chamBranchIdx = 0;
+  chamBranchU = 0.45;
+  chamBranchDir = 1;
+  chamClimbDir = 0;
+  chamGoalSurface: 'branch' | 'trunk' | 'ground' = 'branch';
+  chamGoalTreeIdx = 0;
+  chamGoalBranchIdx = 0;
+  chamGoalBranchU = 0.45;
+  chamGoalY = 420;
+  chamGoalX = 400;
+  chamHanging = false;
+  chamTongueTarget?: Coin;
+  chamTongueTimer = 0;
+  chamTongueX = 0;
+  chamTongueY = 0;
+  chamTongueCaught = false;
+  chamTongueChecked = false;
   hidden = false;
   hometown: string;
   purchaseDate: string;
@@ -296,7 +419,13 @@ export class Bird {
     this.turnToDir = this.dir;
     this.turnProgress = 1.0;
 
-    this.pickSky();
+    if (this.species.key === 'chameleon') {
+      this.initChameleonOnTree();
+      this.state = 'wander';
+      this.pause = 14 + Math.random() * 8;
+    } else {
+      this.pickSky();
+    }
   }
 
   get isBreeder() {
@@ -398,26 +527,200 @@ export class Bird {
   }
 
   get scale() {
-    return (this.isBreeder && this.species.key !== 'phoenix') ? 0.88 : STAGE_SCALE[this.stage];
+    const isFalcon = this.species.key === 'piranha_finch' || this.species.key === 'falcon';
+    const base = (this.isBreeder && this.species.key !== 'phoenix') ? 0.78 : STAGE_SCALE[this.stage];
+    return isFalcon ? base * 1.55 : base;
   }
 
-  private footOffset(nest: boolean) {
+  private footOffset(sp?: Spot | boolean) {
     const s = Math.min(2, Math.max(0, this.stage));
     const localFeet = s === 0 ? 26 : s === 1 ? 32 : 37;
     // On a regular branch, feet rest right on the top wood surface (sp.y + 1)
-    // In a nest, the bird sits slightly settled down into the nesting bowl (~10px deeper)
-    const settle = nest ? 10 * this.scale : 0;
+    // In a nest, the bird sits slightly settled down into the nesting bowl (~10px deeper),
+    // but ONLY if the nest has actually been constructed (nestStage >= 1)!
+    let isBuiltNest = false;
+    if (typeof sp === 'object' && sp !== null) {
+      isBuiltNest = !!sp.nest && (sp.nestStage ?? 0) >= 1;
+    } else if (typeof sp === 'boolean') {
+      isBuiltNest = sp;
+    }
+    const settle = isBuiltNest ? 10 * this.scale : 0;
     return (localFeet * this.scale) - 1 - settle;
   }
 
+  private initChameleonOnTree() {
+    const trees = this.scene.currentLayout?.trees ?? [];
+    if (trees.length > 0) {
+      this.chamTreeIdx = Math.floor(Math.random() * trees.length);
+      const tr = trees[this.chamTreeIdx];
+      const frontBranchIdxs = tr.branches
+        .map((b, i) => ({ b, i }))
+        .filter(({ b }) => (b.depth ?? 0) >= -0.05)
+        .map(({ i }) => i);
+      if (frontBranchIdxs.length > 0) {
+        this.chamBranchIdx = Phaser.Utils.Array.GetRandom(frontBranchIdxs);
+        const br = tr.branches[this.chamBranchIdx];
+        this.chamSurface = 'branch';
+        this.chamBranchU = 0.18 + Math.random() * 0.24;
+        this.chamBranchDir = 1;
+        this.dir = br.x >= br.from[0] ? 1 : -1;
+        this.spr.x = Phaser.Math.Linear(br.from[0], br.x, this.chamBranchU);
+        this.spr.y = Phaser.Math.Linear(br.from[1], br.y, this.chamBranchU);
+      } else {
+        this.chamSurface = 'trunk';
+        this.spr.x = tr.trunkX;
+        this.spr.y = 420;
+      }
+    } else {
+      this.chamSurface = 'ground';
+      this.spr.y = 592;
+    }
+    this.chamGoalSurface = this.chamSurface;
+    this.chamGoalTreeIdx = this.chamTreeIdx;
+    this.chamGoalBranchIdx = this.chamBranchIdx;
+    this.chamGoalBranchU = this.chamBranchU;
+    this.chamGoalX = this.spr.x;
+    this.chamGoalY = this.spr.y;
+    this.tx = this.spr.x;
+    this.ty = this.spr.y;
+  }
+
+  private pickChameleonTarget() {
+    this.chamHanging = false;
+    const trees = this.scene.currentLayout?.trees ?? [];
+    if (trees.length === 0) {
+      this.chamGoalSurface = 'ground';
+      this.chamGoalX = Phaser.Math.Between(140, W - 140);
+      this.chamGoalY = 592;
+      this.tx = this.chamGoalX;
+      this.ty = 592;
+      return;
+    }
+    const targetTreeIdx = Math.random() < 0.8 ? this.chamTreeIdx : Math.floor(Math.random() * trees.length);
+    const tr = trees[targetTreeIdx] ?? trees[0];
+    this.chamGoalTreeIdx = targetTreeIdx;
+    const frontBranchIdxs = tr.branches
+      .map((b, i) => ({ b, i }))
+      .filter(({ b }) => (b.depth ?? 0) >= -0.05)
+      .map(({ i }) => i);
+    if (frontBranchIdxs.length > 0 && Math.random() < 0.72) {
+      this.chamGoalSurface = 'branch';
+      this.chamGoalBranchIdx = Phaser.Utils.Array.GetRandom(frontBranchIdxs);
+      this.chamGoalBranchU = 0.18 + Math.random() * 0.24;
+      const br = tr.branches[this.chamGoalBranchIdx];
+      this.tx = Phaser.Math.Linear(br.from[0], br.x, this.chamGoalBranchU);
+      this.ty = Phaser.Math.Linear(br.from[1], br.y, this.chamGoalBranchU);
+    } else {
+      this.chamGoalSurface = 'trunk';
+      this.chamGoalY = Phaser.Math.Between(Math.round((tr.topY ?? 230) + 55), 530);
+      this.tx = tr.trunkX;
+      this.ty = this.chamGoalY;
+    }
+  }
+
+  /** Picks a perch point on a tree trunk, wooden branch stem, or upper canopy, avoiding all bird nest spots. */
+  private pickTreeSurfacePoint(): { x: number; y: number } {
+    const trees = this.scene.currentLayout?.trees ?? [];
+    const nests = this.scene.spots.filter((s) => s.nest);
+    const farFromNests = (px: number, py: number) =>
+      nests.every((ns) => Phaser.Math.Distance.Between(px, py, ns.x, ns.y) >= 58);
+
+    if (trees.length > 0) {
+      // Non-bird ambush animals prefer staying on their current tree (80% chance) so they walk less
+      let currentTree = trees[0];
+      let minTx = Math.abs(this.spr.x - currentTree.trunkX);
+      for (const t of trees) {
+        const d = Math.abs(this.spr.x - t.trunkX);
+        if (d < minTx) {
+          minTx = d;
+          currentTree = t;
+        }
+      }
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const tr = Math.random() < 0.80 ? currentTree : Phaser.Utils.Array.GetRandom(trees);
+        const roll = Math.random();
+        let px = tr.trunkX;
+        let py = 420;
+        if (roll < 0.50 && tr.branches.length > 0) {
+          // Along wooden branch stem (avoiding tip/nest)
+          const br = Phaser.Utils.Array.GetRandom(tr.branches);
+          const t = 0.22 + Math.random() * 0.58;
+          px = Phaser.Math.Linear(br.from[0], br.x, t);
+          py = Phaser.Math.Linear(br.from[1], br.y, t) - 28 * this.scale;
+        } else if (roll < 0.78) {
+          // Tree trunk bark
+          px = tr.trunkX + (Math.random() - 0.5) * 14;
+          py = Phaser.Math.Between(Math.round((tr.topY ?? 230) + 45), 535);
+        } else {
+          // Upper canopy foliage
+          px = tr.trunkX + (Math.random() - 0.5) * 170;
+          py = (tr.topY ?? 230) - 10 + Math.random() * 48;
+        }
+        if (farFromNests(px, py)) {
+          return { x: Phaser.Math.Clamp(px, 80, W - 80), y: Phaser.Math.Clamp(py, 130, 582) };
+        }
+      }
+      const tr = Phaser.Utils.Array.GetRandom(trees);
+      return { x: tr.trunkX, y: 440 };
+    }
+    return { x: Phaser.Math.Between(140, W - 140), y: 582 };
+  }
+
   private pickSky() {
+    const isNonBird =
+      this.species.key === 'mantis' ||
+      this.species.key === 'chameleon' ||
+      this.species.key === 'horned_frog' ||
+      this.species.key === 'tree_monitor';
+
+    if (this.species.key === 'chameleon') {
+      this.leaveSpot();
+      this.pickChameleonTarget();
+      this.state = 'wander';
+      return;
+    }
+    if (isNonBird) {
+      this.leaveSpot();
+      const pt = this.pickTreeSurfacePoint();
+      this.tx = pt.x;
+      this.ty = pt.y;
+      this.state = 'wander';
+      return;
+    }
+
+    const isFalcon = this.species.key === 'piranha_finch' || this.species.key === 'falcon';
+    if (isFalcon) {
+      // Peregrine Falcon: can rest on any non-nest tree branch (preferring upper branches) when well-fed, or soar across the sky!
+      if (this.fullness > 45 && Math.random() < 0.52) {
+        const falconSpots = this.scene.spots.filter((s) => !s.nest && !s.bird && !s.reserved);
+        if (falconSpots.length > 0) {
+          const upper = falconSpots.filter((s) => s.y <= 380);
+          const s = Phaser.Utils.Array.GetRandom(upper.length > 0 ? upper : falconSpots);
+          s.bird = this;
+          this.spot = s;
+          this.state = 'toSpot';
+          return;
+        }
+      }
+      this.tx = Phaser.Math.Between(100, W - 100);
+      this.ty = Phaser.Math.Between(55, 125);
+      return;
+    }
+
     // Meaningful bird flight:
-    // 1. If well-fed, 35% chance to seek out an empty branch spot to rest and preen!
-    if (this.fullness > 65 && Math.random() < 0.35) {
-      const emptySpot = this.scene.spots.find((s) => !s.bird && !s.reserved && (!this.isBreeder || s.nest));
-      if (emptySpot) {
-        emptySpot.bird = this;
-        this.spot = emptySpot;
+    // 1. If well-fed, seek out an empty branch spot to rest and preen!
+    // Nests (s.nest) are preserved strictly for nest-making birds ready to lay; all non-nest branch spots are free game for all species!
+    if (this.fullness > 58 && Math.random() < 0.52) {
+      const wantsNest = this.isBreeder && this.stage >= 1 && this.layT <= 0;
+      const candidates = this.scene.spots.filter(
+        (s) => !s.bird && !s.reserved && !s.mamaExclusive && (wantsNest ? s.nest && (s.nestStage ?? 0) >= 6 && !s.egg : !s.nest)
+      );
+      const fallbackBranches =
+        candidates.length > 0 ? candidates : this.scene.spots.filter((s) => !s.bird && !s.reserved && !s.nest);
+      if (fallbackBranches.length > 0) {
+        const chosen = Phaser.Utils.Array.GetRandom(fallbackBranches);
+        chosen.bird = this;
+        this.spot = chosen;
         this.state = 'toSpot';
         return;
       }
@@ -434,7 +737,25 @@ export class Bird {
       return;
     }
 
-    // 3. Cruising flight path
+    // 3. 20% chance to swoop down to explore near tree roots!
+    const isHunter = this.species.behavior === 'carnivore' || this.species.behavior === 'apex';
+    if (!isHunter && this.species.key !== 'toucan' && Math.random() < 0.20) {
+      const trees = this.scene.currentLayout?.trees;
+      if (trees && trees.length > 0) {
+        const tree = Phaser.Utils.Array.GetRandom(trees);
+        const groundX = Phaser.Math.Clamp(tree.trunkX + Phaser.Math.Between(-80, 80), 80, W - 80);
+        const danger = this.scene.predators.some(
+          (p) => !p.dying && (p.kind === 'cat' || p.kind === 'snake') && Math.abs(p.spr.x - groundX) < 180
+        );
+        if (!danger) {
+          this.tx = groundX;
+          this.ty = 596 + Math.random() * 16;
+          return;
+        }
+      }
+    }
+
+    // 4. Cruising flight path
     this.tx = Phaser.Math.Between(80, W - 80);
     this.ty = Phaser.Math.Between(90, 480);
   }
@@ -448,6 +769,83 @@ export class Bird {
       this.buildTarget.reserved = false;
       this.buildTarget = undefined;
     }
+  }
+
+  /** Knocks the bird backward/downward when bumped by a stronger entity or predator! */
+  knockdown(srcX: number, srcY: number) {
+    if (this.dead || this.hidden || this.state === 'tumble' || this.state === 'shakeOff' || this.state === 'tangled' || this.knockdownCooldown > 0) return;
+    this.leaveSpot();
+    this.state = 'tumble';
+    const dx = this.spr.x - srcX;
+    const sign = dx >= 0 ? 1 : -1;
+    this.tumbleVx = sign * (110 + Math.random() * 50);
+    this.tumbleVy = -30; // initial pop before tumbling down
+    this.tumbleRot = sign * (4.2 + Math.random() * 2.2);
+    this.knockdownCooldown = 3.6;
+    this.tumbleTime = 0;
+
+    this.scene.burst(this.spr.x, this.spr.y, 0xfde047, 5);
+    playEntityBonkSound();
+  }
+
+  /** Wraps the bird in sticky spider silk, immobilizing it and causing it to tumble to earth! */
+  tangleInSilk() {
+    if (this.dead || this.hidden || this.state === 'tangled') return;
+    this.leaveSpot();
+    this.state = 'tangled';
+    this.tangledTimer = 3.8;
+    this.tumbleVx = (Math.random() - 0.5) * 40;
+    this.tumbleVy = 70; // falls to ground wrapped in silk
+
+    if (!this.silkCocoonImg) {
+      this.silkCocoonImg = this.scene.add.image(0, 0, 'silk_cocoon').setScale(this.scale * 1.15).setDepth(15);
+      this.flip.add(this.silkCocoonImg);
+    }
+    this.silkCocoonImg.setVisible(true);
+    this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 8);
+    this.scene.burst(this.spr.x, this.spr.y, 0x38bdf8, 4);
+    this.scene.toast('🕸️ A bird was entangled in spider silk! Click it to cut it free!');
+    playBirdChirpSound('peep', 0.9);
+  }
+
+  /** Cuts or shakes off the spider silk, freeing the bird to fly once again! */
+  breakFreeFromSilk() {
+    if (this.state !== 'tangled') return;
+    this.state = 'wander';
+    this.pause = 0.4;
+    this.spr.rotation = 0;
+    this.flip.rotation = 0;
+    if (this.silkCocoonImg) {
+      this.silkCocoonImg.destroy();
+      this.silkCocoonImg = undefined;
+    }
+    this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 14);
+    this.scene.burst(this.spr.x, this.spr.y, 0x38bdf8, 8);
+    playBirdChirpSound(this.stage === 0 ? 'peep' : 'happy', 1.0);
+    this.scene.toast('The bird broke free from the spider silk!');
+  }
+
+  /**
+   * Lands the bird on the ground to peck crumbs and hop around like a real wild bird!
+   */
+  startGroundForage(groundY?: number) {
+    this.leaveSpot();
+    this.state = 'groundForage';
+    this.groundTimer = 3.0 + Math.random() * 2.2; // Stay on ground for 3-5 seconds
+    const targetY = groundY ?? (594 + Math.random() * 16);
+    this.groundTargetY = targetY;
+    this.spr.y = targetY;
+    this.spr.rotation = 0;
+    this.flip.rotation = 0;
+    this.isHopping = false;
+    this.hopProgress = 0;
+    this.hopCooldown = 0.15 + Math.random() * 0.25;
+    this.peckTimer = 0.2 + Math.random() * 0.25;
+    this.isPecking = false;
+    this.peckProgress = 0;
+    // Tiny grass rustle puff upon landing
+    this.scene.burst(this.spr.x, targetY + 6, 0x4ade80, 4);
+    this.scene.burst(this.spr.x, targetY + 8, 0xa3e635, 3);
   }
 
   addUnits(n: number) {
@@ -581,7 +979,188 @@ export class Bird {
     }
   }
 
+  private stepChameleonSurface(speed: number, dt: number): boolean {
+    const trees = this.scene.currentLayout?.trees ?? [];
+    if (trees.length === 0) {
+      this.chamSurface = 'ground';
+      const dx = this.chamGoalX - this.spr.x;
+      if (Math.abs(dx) < 8) return true;
+      this.dir = dx >= 0 ? 1 : -1;
+      this.spr.x += this.dir * Math.min(Math.abs(dx), speed * dt);
+      this.spr.y = 592;
+      return false;
+    }
+
+    const groundY = 592;
+    const curTree = trees[this.chamTreeIdx] ?? trees[0];
+    const dstTree = trees[this.chamGoalTreeIdx] ?? trees[0];
+    const sameTree = this.chamTreeIdx === this.chamGoalTreeIdx && this.chamGoalSurface !== 'ground';
+
+    if (this.chamSurface === 'branch') {
+      const br = curTree.branches[this.chamBranchIdx] ?? curTree.branches[0];
+      if (!br) {
+        this.chamSurface = 'trunk';
+        this.spr.x = curTree.trunkX;
+        return false;
+      }
+      const brLen = Math.max(40, Math.hypot(br.x - br.from[0], br.y - br.from[1]));
+      const du = (speed / brLen) * dt;
+      const onGoalBranch = sameTree && this.chamGoalSurface === 'branch' && this.chamBranchIdx === this.chamGoalBranchIdx;
+      const targetU = onGoalBranch ? this.chamGoalBranchU : 0;
+      const diff = targetU - this.chamBranchU;
+
+      if (Math.abs(diff) <= du + 0.015) {
+        this.chamBranchU = targetU;
+        this.spr.x = Phaser.Math.Linear(br.from[0], br.x, this.chamBranchU);
+        this.spr.y = Phaser.Math.Linear(br.from[1], br.y, this.chamBranchU);
+        if (onGoalBranch) return true;
+        // Reached trunk base of this branch
+        this.chamSurface = 'trunk';
+        this.spr.x = curTree.trunkX;
+        this.spr.y = br.from[1];
+        return false;
+      }
+
+      const stepSign = Math.sign(diff);
+      this.chamBranchU = Phaser.Math.Clamp(this.chamBranchU + stepSign * du, 0, 1);
+      const branchOutDir = br.x >= br.from[0] ? 1 : -1;
+      this.chamBranchDir = stepSign >= 0 ? 1 : -1;
+      this.dir = stepSign >= 0 ? branchOutDir : -branchOutDir;
+      this.spr.x = Phaser.Math.Linear(br.from[0], br.x, this.chamBranchU);
+      this.spr.y = Phaser.Math.Linear(br.from[1], br.y, this.chamBranchU);
+      return false;
+    }
+
+    if (this.chamSurface === 'trunk') {
+      this.spr.x = curTree.trunkX;
+      let targetY = groundY;
+      if (sameTree) {
+        if (this.chamGoalSurface === 'branch') {
+          const dstBr = curTree.branches[this.chamGoalBranchIdx] ?? curTree.branches[0];
+          targetY = dstBr ? dstBr.from[1] : this.chamGoalY;
+        } else {
+          targetY = this.chamGoalY;
+        }
+      }
+      const dy = targetY - this.spr.y;
+      this.chamClimbDir = dy >= 0 ? 1 : -1;
+      const step = speed * dt;
+      if (Math.abs(dy) <= step + 4) {
+        this.spr.y = targetY;
+        if (sameTree) {
+          if (this.chamGoalSurface === 'branch') {
+            this.chamSurface = 'branch';
+            this.chamBranchIdx = this.chamGoalBranchIdx;
+            this.chamBranchU = 0.02;
+            const dstBr = curTree.branches[this.chamBranchIdx];
+            this.chamBranchDir = 1;
+            this.dir = dstBr && dstBr.x >= dstBr.from[0] ? 1 : -1;
+            return false;
+          }
+          return true;
+        }
+        this.chamSurface = 'ground';
+        this.spr.y = groundY;
+        return false;
+      }
+      this.spr.y += this.chamClimbDir * step;
+      return false;
+    }
+
+    // Ground crawl between trees
+    this.spr.y = groundY;
+    const dstX = this.chamGoalSurface === 'ground' ? this.chamGoalX : dstTree.trunkX;
+    const dx = dstX - this.spr.x;
+    this.dir = dx >= 0 ? 1 : -1;
+    const step = speed * dt;
+    if (Math.abs(dx) <= step + 6) {
+      this.spr.x = dstX;
+      if (this.chamGoalSurface === 'ground') return true;
+      this.chamTreeIdx = this.chamGoalTreeIdx;
+      this.chamSurface = 'trunk';
+      this.chamClimbDir = -1;
+      return false;
+    }
+    this.spr.x += this.dir * step;
+    return false;
+  }
+
+  private crawlReptileTo(_tx: number, _ty: number, speed: number, dt: number): boolean {
+    return this.stepChameleonSurface(speed, dt);
+  }
+
+  /** Whip-fast long-range tongue strike that catches a moth and reels it back into the chameleon's mouth. */
+  private updateChameleonTongue(dt: number): boolean {
+    const target = this.chamTongueTarget;
+    if (!target || this.chamTongueTimer <= 0) return false;
+    if (target.collected) {
+      this.chamTongueTarget = undefined;
+      this.chamTongueTimer = 0;
+      this.chamTongueCaught = false;
+      this.chamTongueChecked = false;
+      return false;
+    }
+
+    const prevT = this.chamTongueTimer;
+    this.chamTongueTimer += dt;
+    if (prevT === 0 || this.chamTongueTimer < 0.65) {
+      // 0..0.65s: turn body & head slowly to track the moth before firing
+      this.chamTongueCaught = false;
+      this.chamTongueChecked = false;
+      this.chamHanging = false;
+      const wantDir = target.img.x >= this.spr.x ? 1 : -1;
+      this.dir = wantDir;
+      if (this.chamSurface === 'branch') {
+        const tr = this.scene.currentLayout?.trees?.[this.chamTreeIdx];
+        const br = tr?.branches?.[this.chamBranchIdx];
+        if (br) {
+          const branchOutDir = br.x >= br.from[0] ? 1 : -1;
+          this.chamBranchDir = wantDir === branchOutDir ? 1 : -1;
+        }
+      } else if (this.chamSurface === 'trunk') {
+        this.chamClimbDir = target.img.y >= this.spr.y ? 1 : -1;
+      }
+      this.chamTongueX = target.img.x;
+      this.chamTongueY = target.img.y;
+    } else if (this.chamTongueTimer >= 0.76) {
+      if (!this.chamTongueChecked) {
+        this.chamTongueChecked = true;
+        const hitDist = Phaser.Math.Distance.Between(this.chamTongueX, this.chamTongueY, target.img.x, target.img.y);
+        this.chamTongueCaught = hitDist < 48;
+      }
+      if (this.chamTongueCaught) {
+        // 0.76..0.98s: reel the caught moth straight back into the chameleon's mouth
+        const pull = Math.min(1, dt * 18);
+        target.img.x = Phaser.Math.Linear(target.img.x, this.spr.x, pull);
+        target.img.y = Phaser.Math.Linear(target.img.y, this.spr.y, pull);
+        this.chamTongueX = target.img.x;
+        this.chamTongueY = target.img.y;
+      }
+    }
+
+    if (this.chamTongueCaught && this.chamTongueTimer >= 0.98) {
+      this.scene.eatBeetle(this, target);
+      this.chamTongueTarget = undefined;
+      this.chamTongueTimer = 0;
+      this.chamTongueCaught = false;
+      this.chamTongueChecked = false;
+      this.state = 'wander';
+      this.pause = 18 + Math.random() * 12;
+      this.tx = this.spr.x;
+      this.ty = this.spr.y;
+    } else if (!this.chamTongueCaught && this.chamTongueChecked && this.chamTongueTimer >= 0.88) {
+      // Missed! Retracted immediately; reset so it can aim and try again
+      this.chamTongueTarget = undefined;
+      this.chamTongueTimer = 0;
+      this.chamTongueChecked = false;
+    }
+    return true;
+  }
+
   private moveTo(tx: number, ty: number, speed: number, dt: number) {
+    if (this.species.key === 'chameleon') {
+      return this.crawlReptileTo(tx, ty, Math.min(speed, 44), dt);
+    }
     const d = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tx, ty);
     if (d < 6) return true;
     const vx = ((tx - this.spr.x) / d) * speed;
@@ -611,15 +1190,58 @@ export class Bird {
   }
 
   update(dt: number, t: number) {
+    if (this.dead || !this.body?.scene) {
+      const anySelf = this as any;
+      if (anySelf.fireflyRing) {
+        anySelf.fireflyRing.destroy();
+        anySelf.fireflyRing = undefined;
+      }
+      return;
+    }
+    const anyFirefly = this as any;
+    if (anyFirefly.fireflyShield) {
+      anyFirefly.fireflyShieldT = (anyFirefly.fireflyShieldT ?? 0) - dt;
+      if (anyFirefly.fireflyShieldT <= 0) {
+        anyFirefly.fireflyShield = false;
+        if (anyFirefly.fireflyRing) {
+          anyFirefly.fireflyRing.destroy();
+          anyFirefly.fireflyRing = undefined;
+        }
+      } else if (anyFirefly.fireflyRing) {
+        anyFirefly.fireflyRing.setPosition(this.spr.x, this.spr.y);
+        const pulse = 1 + Math.sin(t * 0.008) * 0.12;
+        anyFirefly.fireflyRing.setScale(pulse);
+        const fade = anyFirefly.fireflyShieldT < 1.0 ? Math.max(0.2, anyFirefly.fireflyShieldT) : 1;
+        anyFirefly.fireflyRing.setAlpha(fade);
+      }
+    }
     if (this.hidden) {
       this.spr.setVisible(false);
       return;
     }
+    if (!this.spr.visible) this.spr.setVisible(true);
+    this.knockdownCooldown = Math.max(0, this.knockdownCooldown - dt);
+    if (this.poisonTimer > 0) {
+      this.poisonTimer -= dt;
+      if (Math.random() < 0.16) {
+        this.scene.burst(this.spr.x, this.spr.y, 0x84cc16, 1);
+      }
+      if (this.poisonTimer <= 0) {
+        this.scene.floatText(this.spr.x, this.spr.y - 26, '☠️ POISONED!', '#a3e635', '#1a2e05');
+        this.scene.killBird(this, 'eaten');
+        return;
+      }
+    }
     const inCombat = this.scene.predators.some((p) => !p.dying && p.kind !== 'glutton');
     if (!inCombat) {
-      const baseHunger = this.isBreeder ? 4.0 : this.stage === 0 ? 5.2 : 4.4;
-      const hungerRate = baseHunger * this.metabolism;
-      this.fullness = Math.max(0, this.fullness - hungerRate * dt);
+      if (this.scene.testSandbox && !this.scene.testHunger) {
+        this.fullness = 100;
+      } else {
+        const baseHunger = this.isBreeder ? 4.0 : this.stage === 0 ? 5.2 : 4.4;
+        const cricketBonus = this.scene.hasCompanion('cricket') ? 1 / 1.3 : 1;
+        const hungerRate = baseHunger * this.metabolism * cricketBonus;
+        this.fullness = Math.max(0, this.fullness - hungerRate * dt);
+      }
       if (this.fullness <= 0) {
         this.sick = 1;
         // In Insaniquarium, reaching 0 fullness after ~10s of being green causes starvation death!
@@ -713,6 +1335,13 @@ export class Bird {
       this.shadow.y = surfaceY;
       this.shadow.setScale(this.scale * 0.75, this.scale * 0.35);
       this.shadow.setAlpha(0.38);
+    } else if (this.state === 'groundForage') {
+      surfaceY = this.groundTargetY + 5;
+      this.shadow.y = surfaceY;
+      const jumpHeight = Math.max(0, surfaceY - this.spr.y);
+      const sMult = 1.0 - (jumpHeight / 15) * 0.15;
+      this.shadow.setScale(this.scale * 0.85 * sMult, this.scale * 0.42 * sMult);
+      this.shadow.setAlpha(0.42 - (jumpHeight / 15) * 0.1);
     } else {
       // Find nearest perch or canopy branch surface below the bird
       for (const sp of this.scene.spots) {
@@ -760,12 +1389,28 @@ export class Bird {
       this.spr.y += Math.sin(t * 0.015 + this.phase) * 1.5;
     }
 
+    if (
+      (this as any).herdedUntil > this.scene.time.now &&
+      this.state !== 'tumble' &&
+      this.state !== 'shakeOff' &&
+      this.state !== 'tangled'
+    ) {
+      this.moveTo(this.tx, this.ty, 235, dt);
+      return;
+    }
+
     const hungry = this.fullness < 65;
     const isHunter = this.species.behavior === 'carnivore' || this.species.behavior === 'apex';
-    if (hungry && this.state !== 'seek') {
+    if (this.state !== 'tumble' && this.state !== 'shakeOff' && hungry && this.state !== 'seek') {
       if (isHunter) {
         const prey = this.scene.nearestPrey(this.spr.x, this.spr.y, this);
         if (prey) {
+          this.leaveSpot();
+          this.state = 'seek';
+        }
+      } else if (this.species.key === 'chameleon') {
+        const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+        if (beetle) {
           this.leaveSpot();
           this.state = 'seek';
         }
@@ -792,12 +1437,35 @@ export class Bird {
               this.scene.eatPrey(this, prey);
               this.state = 'wander';
               this.pause = 0.8;
+              this.chooseNext();
             }
             break;
           }
           // Hunters (Falcon & Owl) only hunt live birds; they never eat grain or seeds!
           this.state = 'wander';
           this.pause = 0.6;
+          this.chooseNext();
+          break;
+        }
+        if (this.species.key === 'chameleon') {
+          if (this.updateChameleonTongue(dt)) {
+            break;
+          }
+          const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+          if (beetle) {
+            this.dir = beetle.img.x >= this.spr.x ? 1 : -1;
+            // Whip-fast long-range tongue snipe from anywhere on the tree!
+            this.chamTongueTarget = beetle;
+            this.chamTongueTimer = 0.001;
+            this.chamTongueX = beetle.img.x;
+            this.chamTongueY = beetle.img.y;
+            break;
+          }
+          // If no moth is around, stay perched & wait patiently (don't wander aimlessly!)
+          this.state = 'wander';
+          this.pause = 18 + Math.random() * 12;
+          this.tx = this.spr.x;
+          this.ty = this.spr.y;
           break;
         }
         if (this.species.key === 'toucan') {
@@ -818,10 +1486,15 @@ export class Bird {
             const f = this.scene.nearestFood(this.spr.x, this.spr.y, true);
             if (f) {
               const reached = this.moveTo(f.img.x, f.img.y - 10 * this.scale, 200, dt);
-              if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, f.img.x, f.img.y) < 22) {
+              if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, f.img.x, f.img.y) < 34) {
+                const wasOnGround = f.landed || f.img.y >= f.groundY - 18 || this.spr.y >= 575;
                 this.scene.eatFood(f, this);
-                this.state = 'wander';
-                this.pause = 1.0;
+                if (wasOnGround) {
+                  this.startGroundForage(Math.min(618, Math.max(592, f.groundY || 600)));
+                } else {
+                  this.state = 'wander';
+                  this.pause = 1.0;
+                }
               }
               break;
             }
@@ -839,22 +1512,256 @@ export class Bird {
         const isDescending = f.img.y > this.spr.y + 25;
         const seekSpeed = isDescending ? 270 : 190;
         const reached = this.moveTo(f.img.x, f.img.y - 10 * this.scale, seekSpeed, dt);
-        if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, f.img.x, f.img.y) < 22) {
+        if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, f.img.x, f.img.y) < 34) {
+          const wasOnGround = f.landed || f.img.y >= f.groundY - 18 || this.spr.y >= 575;
           this.scene.eatFood(f, this);
+          if (wasOnGround && !isHunter && this.species.key !== 'toucan') {
+            this.startGroundForage(Math.min(618, Math.max(592, f.groundY || 600)));
+          } else {
+            this.state = 'wander';
+            this.pause = 1.0 + Math.random() * 0.8;
+          }
+        }
+        break;
+      }
+      case 'groundForage': {
+        flying = false;
+        this.groundTimer -= dt;
+        this.spr.rotation = 0; // Strictly maintain upright posture on the ground
+
+        // Check if there is nearby food on the ground (< 220px) to hop towards and feast on!
+        const nearbyFood = this.scene.foods.find(
+          (food) => !food.eaten && (food.landed || food.img.y >= food.groundY - 20) && Math.abs(food.img.x - this.spr.x) < 220
+        );
+
+        // If food is immediately within reach, peck and eat it!
+        if (nearbyFood && Math.abs(nearbyFood.img.x - this.spr.x) < 32) {
+          this.scene.eatFood(nearbyFood, this);
+          this.groundTimer = Math.max(this.groundTimer, 2.8); // Extend ground foraging time!
+          this.isPecking = true;
+          this.peckProgress = 0;
+        }
+
+        if (!this.isHopping) {
+          this.spr.y = this.groundTargetY;
+
+          if (this.isPecking) {
+            this.peckProgress += dt / 0.16;
+            // Gentle head dip for crumb pecking
+            this.flip.rotation = Math.sin(Math.min(1, this.peckProgress) * Math.PI) * 0.16;
+            if (this.peckProgress >= 1) {
+              this.isPecking = false;
+              this.peckProgress = 0;
+              this.flip.rotation = 0;
+              this.hopCooldown = 0.14 + Math.random() * 0.22;
+            }
+          } else {
+            this.flip.rotation = 0;
+            this.peckTimer -= dt;
+            this.hopCooldown -= dt;
+
+            if (this.peckTimer <= 0) {
+              this.isPecking = true;
+              this.peckProgress = 0;
+              this.peckTimer = 0.5 + Math.random() * 0.7;
+            } else if (this.hopCooldown <= 0) {
+              // Initiate a cute double-footed bird hop!
+              this.isHopping = true;
+              this.hopProgress = 0;
+              this.hopDuration = 0.22 + Math.random() * 0.08;
+              this.hopStartX = this.spr.x;
+
+              if (nearbyFood) {
+                // Hop towards the delicious ground food!
+                const dist = nearbyFood.img.x - this.spr.x;
+                const step = Phaser.Math.Clamp(dist, -34, 34);
+                this.hopTargetX = Phaser.Math.Clamp(this.spr.x + step, 80, W - 80);
+              } else {
+                // Random little hop or hop in facing direction
+                const hopDist = (16 + Math.random() * 22) * (Math.random() < 0.25 ? -this.dir : this.dir);
+                this.hopTargetX = Phaser.Math.Clamp(this.spr.x + hopDist, 80, W - 80);
+              }
+
+              this.dir = this.hopTargetX >= this.hopStartX ? 1 : -1;
+              this.scene.burst(this.spr.x, this.groundTargetY + 4, 0x94a3b8, 2);
+            }
+          }
+        } else {
+          // In mid-hop!
+          this.flip.rotation = 0;
+          this.hopProgress += dt / this.hopDuration;
+          const p = Math.min(1, this.hopProgress);
+          this.spr.x = Phaser.Math.Linear(this.hopStartX, this.hopTargetX, p);
+          // Parabolic jump arc (up to 15px high)
+          const jumpArc = Math.sin(p * Math.PI);
+          this.spr.y = this.groundTargetY - jumpArc * 15;
+
+          if (this.hopProgress >= 1) {
+            // Landed!
+            this.spr.y = this.groundTargetY;
+            this.isHopping = false;
+            this.hopProgress = 0;
+            this.hopCooldown = 0.22 + Math.random() * 0.38;
+            this.scene.burst(this.spr.x, this.groundTargetY + 6, 0xa3e635, 2);
+          }
+        }
+
+        // When foraging timer expires, chirp and launch into the air!
+        if (this.groundTimer <= 0) {
+          playBirdChirpSound(this.stage === 0 ? 'peep' : 'happy', 0.9);
+          this.scene.burst(this.spr.x, this.groundTargetY + 6, 0x86efac, 5);
+          this.spr.y -= 12;
+          this.spr.rotation = 0;
+          this.flip.rotation = 0;
+          this.isPecking = false;
+          this.isHopping = false;
           this.state = 'wander';
-          this.pause = 1.0 + Math.random() * 0.8;
+          this.pickSky();
+        }
+        break;
+      }
+      case 'tumble': {
+        flying = true;
+        this.tumbleTime += dt;
+        // Ragdoll panic flailing wings & body wobble
+        this.wing.rotation = Math.sin(t * 0.055) * 1.45 + Math.cos(t * 0.08) * 0.35;
+        this.flip.rotation = Math.cos(t * 0.045) * 0.45;
+
+        // Aerodynamic damping & gravity
+        this.tumbleRot *= Math.pow(0.18, dt);
+        this.tumbleVx *= Math.pow(0.45, dt);
+        this.tumbleVy += 620 * dt;
+
+        this.spr.x += this.tumbleVx * dt;
+        this.spr.y += this.tumbleVy * dt;
+        this.spr.rotation += this.tumbleRot * dt;
+
+        if (this.spr.x < 55) {
+          this.spr.x = 55;
+          this.tumbleVx = Math.abs(this.tumbleVx) * 0.6;
+        } else if (this.spr.x > W - 55) {
+          this.spr.x = W - 55;
+          this.tumbleVx = -Math.abs(this.tumbleVx) * 0.6;
+        }
+
+        // Flight Recovery Reflex:
+        // After initial tumbling disorientation (> 0.32s), if the bird is still airborne (y < 520),
+        // it tries to right its body, flap vigorously, and catch the air!
+        if (this.tumbleTime > 0.32 && this.spr.y < 520) {
+          // Self-righting rotation towards upright (0 rad)
+          this.spr.rotation = Phaser.Math.Linear(this.spr.rotation, 0, dt * 10);
+          // Rapid upward flapping lift
+          this.tumbleVy -= 1200 * dt;
+
+          // Once straightened out and descent is arrested: successful mid-air recovery!
+          if (Math.abs(this.spr.rotation) < 0.28 && this.tumbleVy < 40) {
+            this.state = 'wander';
+            this.spr.rotation = 0;
+            this.flip.rotation = 0;
+            this.pause = 0.35;
+            this.ty = Math.max(120, this.spr.y - 60);
+            this.tx = this.spr.x + this.dir * 120;
+            this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 8);
+            playBirdChirpSound(this.stage === 0 ? 'peep' : 'happy', 1.0);
+            break;
+          }
+        }
+
+        const groundY = 596 + (Math.abs(this.spr.x * 7) % 14);
+        if (this.spr.y >= groundY) {
+          this.spr.y = groundY;
+          this.spr.rotation = 0;
+          this.flip.rotation = 0;
+          this.state = 'shakeOff';
+          this.shakeOffTimer = 1.4 + Math.random() * 0.4;
+          this.scene.burst(this.spr.x, groundY + 4, 0x86efac, 5);
+          playBirdChirpSound('peep', 0.85);
+        }
+        break;
+      }
+      case 'tangled': {
+        flying = false;
+        this.tangledTimer -= dt;
+        // Gravity pulls bound bird down
+        this.tumbleVy += 520 * dt;
+        this.spr.y += this.tumbleVy * dt;
+        this.spr.x += this.tumbleVx * dt;
+        this.spr.rotation = Math.sin(t * 0.04) * 0.22; // struggle wiggle
+
+        const groundY = 596 + (Math.abs(this.spr.x * 7) % 14);
+        if (this.spr.y >= groundY) {
+          this.spr.y = groundY;
+          this.tumbleVy = 0;
+          this.tumbleVx = 0;
+        }
+
+        if (Math.random() < 0.06) {
+          this.scene.burst(this.spr.x + (Math.random() - 0.5) * 16, this.spr.y, 0xffffff, 1);
+        }
+
+        if (this.tangledTimer <= 0) {
+          this.breakFreeFromSilk();
+        }
+        break;
+      }
+      case 'shakeOff': {
+        flying = false;
+        this.shakeOffTimer -= dt;
+        this.spr.rotation = Math.sin(t * 0.04) * 0.16; // dizzy shake
+        this.flip.rotation = Math.cos(t * 0.05) * 0.10;
+
+        if (Math.random() < 0.08) {
+          this.scene.burst(this.spr.x + (Math.random() - 0.5) * 14, this.spr.y - 20, 0xfde047, 1);
+        }
+
+        if (this.shakeOffTimer <= 0) {
+          this.spr.rotation = 0;
+          this.flip.rotation = 0;
+          this.state = 'wander';
+          this.ty = 300 + Math.random() * 80;
+          this.tx = this.spr.x + (this.dir * 100);
+          this.scene.burst(this.spr.x, this.spr.y - 8, 0xffffff, 4);
+          playBirdChirpSound('happy', 1.0);
         }
         break;
       }
       case 'wander': {
+        if (this.species.key === 'chameleon') {
+          if (this.updateChameleonTongue(dt)) {
+            break;
+          }
+          if ((this.fullness < 92 || this.scene.testSandbox) && this.pause > 0) {
+            const moth = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+            if (moth) {
+              this.chamTongueTarget = moth;
+              this.chamTongueTimer = 0.001;
+              this.chamTongueX = moth.img.x;
+              this.chamTongueY = moth.img.y;
+              break;
+            }
+          }
+        }
         if (this.pause > 0) {
           this.pause -= dt;
           this.flip.rotation = 0;
           this.spr.rotation = 0;
-          this.spr.y += Math.sin(t * 0.005 + this.phase) * 0.35;
-          if (this.pause <= 0) this.chooseNext();
+          if (this.species.key !== 'chameleon') {
+            this.spr.y += Math.sin(t * 0.005 + this.phase) * 0.35;
+          }
+          if (this.pause <= 0) {
+            this.chamHanging = false;
+            this.chooseNext();
+          }
         } else if (this.moveTo(this.tx, this.ty, 110, dt)) {
-          this.pause = 0.3 + Math.random() * 0.7;
+          // If the bird reached the ground, touch down into ground forage mode!
+          if (this.ty >= 585 && this.spr.y >= 580 && !isHunter && this.species.key !== 'toucan' && this.species.key !== 'chameleon') {
+            this.startGroundForage(this.ty);
+          } else {
+            this.pause = this.species.key === 'chameleon' ? (24 + Math.random() * 16) : (0.3 + Math.random() * 0.7);
+            if (this.species.key === 'chameleon' && this.chamSurface === 'branch') {
+              this.chamHanging = Math.random() < 0.55;
+            }
+          }
         }
         break;
       }
@@ -877,7 +1784,7 @@ export class Bird {
           if (this.buildTarget && (!this.buildTarget.bird || this.buildTarget.bird === this)) {
             this.state = 'buildNest';
             this.tx = this.buildTarget.x;
-            this.ty = this.buildTarget.y - this.footOffset(true);
+            this.ty = this.buildTarget.y - this.footOffset(this.buildTarget);
             this.pause = 0.2;
           } else {
             this.leaveSpot();
@@ -897,7 +1804,7 @@ export class Bird {
           this.state = 'wander';
           break;
         }
-        if (this.moveTo(target.x, target.y - this.footOffset(true), 150, dt)) {
+        if (this.moveTo(target.x, target.y - this.footOffset(target), 150, dt)) {
           flying = false;
           this.flip.rotation = 0;
           this.spr.rotation = 0;
@@ -937,9 +1844,9 @@ export class Bird {
           this.state = 'wander';
           break;
         }
-        if (this.moveTo(sp.x, sp.y - this.footOffset(sp.nest), 130, dt)) {
+        if (this.moveTo(sp.x, sp.y - this.footOffset(sp), 130, dt)) {
           this.state = 'rest';
-          this.restT = 7 + Math.random() * 8;
+          this.restT = this.species.key === 'chameleon' ? 12 + Math.random() * 8 : 7 + Math.random() * 8;
           this.restElapsed = 0;
           this.flip.rotation = 0;
           this.spr.rotation = 0;
@@ -955,7 +1862,7 @@ export class Bird {
           break;
         }
         this.spr.x = sp.x;
-        this.spr.y = sp.y - this.footOffset(sp.nest);
+        this.spr.y = sp.y - this.footOffset(sp);
         this.restT -= dt;
         this.restElapsed += dt;
 
@@ -991,7 +1898,7 @@ export class Bird {
       }
     }
 
-    if (flying && this.state !== 'rest') {
+    if (flying && this.state !== 'rest' && this.species.key !== 'chameleon') {
       this.spr.y += Math.sin(t * 0.005 + this.phase) * 0.22;
     }
 
@@ -1021,6 +1928,14 @@ export class Bird {
     const profileKey = this.scene.textures.exists(`bird_${texKey}_${s}`) ? `bird_${texKey}_${s}` : `bird_${texKey}`;
     const turnKey = this.scene.textures.exists(`bird_${texKey}_${s}_turn`) ? `bird_${texKey}_${s}_turn` : profileKey;
 
+    if (this.dead || !this.body?.scene) {
+      const anySelf = this as any;
+      if (anySelf.fireflyRing) {
+        anySelf.fireflyRing.destroy();
+        anySelf.fireflyRing = undefined;
+      }
+      return;
+    }
     const targetBodyTex = isTurningFront ? turnKey : profileKey;
     if (this.body.texture.key !== targetBodyTex) {
       this.body.setTexture(targetBodyTex);
@@ -1040,11 +1955,11 @@ export class Bird {
     this.flip.scaleY = 1.0 + turnSine * 0.12;
 
     // 2. 3D Banking Roll (Tilts wings into the turn like a real bird):
-    if (flying && this.state !== 'rest') {
+    if (flying && this.state !== 'rest' && this.state !== 'groundForage' && this.state !== 'tumble' && this.state !== 'shakeOff') {
       const bankRoll = -turnSine * 0.22 * this.turnToDir;
       this.spr.rotation += bankRoll;
-    } else if (this.state === 'rest') {
-      // Cute playful little 3D hop on the perch when turning around!
+    } else if (this.state === 'rest' || this.state === 'groundForage' || this.state === 'shakeOff') {
+      // Cute playful little 3D hop on the perch or ground when turning around!
       this.body.y = -turnSine * 6;
     }
 
@@ -1083,7 +1998,7 @@ export class Bird {
     const flapRate = this.stage === 0 ? 0.046 : this.stage === 1 ? 0.034 : 0.024;
     const flapAmp = this.stage === 0 ? 0.95 : this.stage === 1 ? 0.88 : 0.78;
 
-    this.body.y = this.state === 'rest' ? -turnSine * 5 : 0;
+    this.body.y = (this.state === 'rest' || this.state === 'groundForage') ? -turnSine * 5 : 0;
     this.bodyShadow.y = 7;
     this.body.setScale(1);
     this.bodyShadow.setScale(1);
@@ -1131,18 +2046,25 @@ export class Bird {
       this.body.scaleX = 1.0 - breath * 0.5;
     }
 
+    const dawnChorusActive = ((this.scene as any).dawnChorusTimer ?? 0) > 0;
+    const dawnHaste = dawnChorusActive ? 1.65 : 1.0;
+    if (dawnChorusActive && Math.random() < 0.035) {
+      this.scene.burst(this.spr.x + Phaser.Math.Between(-10, 10), this.spr.y - 18, 0xfbbf24, 1);
+    }
+
     // Songster chirp: Canary sings and prompts nearby birds to drop currency
     if (this.species.behavior === 'singer' && this.fullness >= 35) {
-      this.songT -= dt;
+      this.songT -= dt * (dawnChorusActive ? 1.4 : 1.0);
       if (this.songT <= 0) {
         this.songT = 22 + Math.random() * 10;
         this.scene.birdChirp(this);
       }
     }
 
-    // Currency drops: strictly timed interval independent of feeding
+    // Currency drops: strictly timed interval independent of feeding (boosted 1.65x during Rusty's Dawn Chorus!)
     if ((!this.isBreeder || this.species.key === 'phoenix') && !isHunter && this.stage >= 1) {
-      this.coinT -= dt;
+      const flockHaste = this.scene.hasFlockSynergy('flock_songbirds') ? 1.12 : 1.0;
+      this.coinT -= dt * dawnHaste * flockHaste;
       if (this.coinT <= 0) {
         if (this.sick === 0) {
           this.dropCurrency();
@@ -1165,6 +2087,15 @@ export class Bird {
         this.scene.dropCoin(this.spr.x, this.spr.y + 20 * this.scale, 500, 'drop_solar_ember');
       }
       this.scene.burst(this.spr.x, this.spr.y + 10, 0xffd54f, 8);
+      return;
+    }
+    if (this.species.key === 'tree_creeper') {
+      if (this.scene.sandbox) {
+        if (this.fullness < 35) return;
+      }
+      // Bark-foraging treecreeper flushes Golden Tree Beetles out of bark/branches
+      this.scene.dropCoin(this.spr.x, this.spr.y + 15 * this.scale, 150, 'drop_beetle');
+      this.scene.burst(this.spr.x, this.spr.y + 8, 0x8d6e63, 6);
       return;
     }
     if (this.easterEgg === 'hedwig') {
@@ -1202,10 +2133,48 @@ export class Bird {
   }
 
   private chooseNext() {
-    // 1. Between feeding: only satiated birds that reached medium size (stage >= 1, fullness >= 75) gather twigs and weave nests!
-    if (this.stage >= 1 && this.fullness >= 75 && !this.scene.predators.some((p) => !p.dying && p.kind !== 'glutton')) {
-      const unfinished = this.scene.spots.find((s) => s.nest && (s.nestStage ?? 0) < 6 && !s.bird && !s.reserved);
-      const buildChance = this.isBreeder ? 0.85 : 0.45;
+    const isNonBird =
+      this.species.key === 'mantis' ||
+      this.species.key === 'chameleon' ||
+      this.species.key === 'horned_frog' ||
+      this.species.key === 'tree_monitor';
+
+    if (this.species.key === 'chameleon') {
+      this.leaveSpot();
+      this.pickChameleonTarget();
+      this.state = 'wander';
+      return;
+    }
+    if (isNonBird) {
+      // Non-bird arboreal species (mantis, horned frog, tree monitor) can rest on any non-nest tree branch spot!
+      const openBranchSpots = this.scene.spots.filter((s) => !s.nest && !s.bird && !s.reserved);
+      if (openBranchSpots.length > 0 && Math.random() < 0.65) {
+        const s = Phaser.Utils.Array.GetRandom(openBranchSpots);
+        s.bird = this;
+        this.spot = s;
+        this.state = 'toSpot';
+        return;
+      }
+      this.leaveSpot();
+      const pt = this.pickTreeSurfacePoint();
+      this.tx = pt.x;
+      this.ty = pt.y;
+      this.state = 'wander';
+      return;
+    }
+
+    const isFalcon = this.species.key === 'piranha_finch' || this.species.key === 'falcon';
+    if (isFalcon) {
+      this.leaveSpot();
+      this.pickSky();
+      this.state = 'wander';
+      return;
+    }
+
+    // 1. Between feeding: only satiated nest-making birds that reached medium size (stage >= 1, fullness >= 75) gather twigs and weave nests!
+    if (!isNonBird && this.isBreeder && this.stage >= 1 && this.fullness >= 75 && !this.scene.predators.some((p) => !p.dying && p.kind !== 'glutton')) {
+      const unfinished = this.scene.spots.find((s) => s.nest && (s.nestStage ?? 0) < 6 && !s.bird && !s.reserved && !s.mamaExclusive);
+      const buildChance = 0.85;
       if (unfinished && Math.random() < buildChance) {
         unfinished.reserved = true;
         this.buildTarget = unfinished;
@@ -1216,11 +2185,41 @@ export class Bird {
       }
     }
 
-    const free = this.scene.spots.filter((s) => !s.bird && !s.reserved && !(s.nest && s.egg));
-    if (free.length > 0 && Math.random() < 0.45) {
-      const nests = free.filter((s) => s.nest && (s.nestStage ?? 0) >= 6);
-      const pool = this.isBreeder && this.layT <= 0 && nests.length > 0 ? nests : free;
-      const s = Phaser.Utils.Array.GetRandom(pool);
+    // 2. 15% chance to fly down to explore near tree roots!
+    const isHunter = this.species.behavior === 'carnivore' || this.species.behavior === 'apex';
+    if (!isHunter && this.species.key !== 'toucan' && Math.random() < 0.15) {
+      const trees = this.scene.currentLayout?.trees;
+      if (trees && trees.length > 0) {
+        const tree = Phaser.Utils.Array.GetRandom(trees);
+        const groundX = Phaser.Math.Clamp(tree.trunkX + Phaser.Math.Between(-80, 80), 80, W - 80);
+        const danger = this.scene.predators.some(
+          (p) => !p.dying && (p.kind === 'cat' || p.kind === 'snake') && Math.abs(p.spr.x - groundX) < 180
+        );
+        if (!danger) {
+          this.leaveSpot();
+          this.tx = groundX;
+          this.ty = 596 + Math.random() * 16;
+          this.state = 'wander';
+          return;
+        }
+      }
+    }
+
+    // Nests (s.nest) are strictly preserved for nest-making birds ready to lay an egg;
+    // all other wooden branch spots (!s.nest) are free game for ALL species!
+    const readyToLay = this.isBreeder && this.stage >= 1 && this.layT <= 0;
+    const readyNests = readyToLay
+      ? this.scene.spots.filter((s) => s.nest && (s.nestStage ?? 0) >= 6 && !s.bird && !s.reserved && !s.egg && !s.mamaExclusive)
+      : [];
+    const freeBranchSpots = this.scene.spots.filter((s) => !s.nest && !s.bird && !s.reserved);
+
+    if (readyNests.length > 0) {
+      const s = Phaser.Utils.Array.GetRandom(readyNests);
+      s.bird = this;
+      this.spot = s;
+      this.state = 'toSpot';
+    } else if (freeBranchSpots.length > 0 && Math.random() < 0.65) {
+      const s = Phaser.Utils.Array.GetRandom(freeBranchSpots);
       s.bird = this;
       this.spot = s;
       this.state = 'toSpot';
@@ -1269,15 +2268,83 @@ export class Predator {
   phase = Math.random() * 10;
   foodsEaten = 0;
   maxFoods = 10;
+  bearStanding = false;
+  bearSwipeT = 0;
+  bearChompT = 0;
+  private bearJumpVy = 0;
+  private bearRoarCd = 0;
+  private bearAttackCd = 0;
+  private bearClimbingTree = false;
+  private bearTreeT = 0;
+  private bearTreeTrunkX = 0;
   private missileCooldown = 5.0;
+  private droneLockTargets: Bird[] = [];
   private catLeaping = false;
+  private catVx = 0;
   private catVy = 0;
   private catCrouchT = 0;
+  private catGrabbedBird?: Bird;
+  private catShakeT = 0;
+  catState: 'ground' | 'leap' | 'climb_trunk' | 'branch' | 'groom' | 'cursor_cling' = 'ground';
+  catTreeIndex = 0;
+  catBranchIndex = 0;
+  catBranchU = 0;
+  catBranchDir = 1;
+  catClimbDir = -1;
+  catSlopePitch = 0;
+  private catTargetBranch?: { treeIdx: number; branchIdx: number; branchU: number };
+  private catGroomT = 0;
+  private catGroomCd = 14;
+  private catClingShake = 0;
+  private catClingLastX = 0;
+  private catClingLastY = 0;
+  private catClingGrabbed = false;
+  grabCling(px: number, py: number) {
+    this.catClingGrabbed = true;
+    this.catClingLastX = px;
+    this.catClingLastY = py;
+  }
+  weaselState: 'patrol' | 'periscope' | 'dash' | 'lunge' | 'burrow' | 'climb_trunk' | 'dash_branch' = 'patrol';
+  private weaselTimer = 0.6;
+  private weaselVx = 0;
+  private weaselVy = 0;
+  private weaselBurrowCd = 0;
+  private weaselTargetX = 640;
+  weaselTreeIndex = 0;
+  weaselBranchIndex = 0;
+  weaselBranchU = 0;
+  weaselBranchDir = 1;
+  weaselClimbDir = -1;
+  weaselSurfaceAngle = 0.6;
+  spiderState: 'appear_silk' | 'crawl_branch' | 'climb_trunk' | 'web_swing' | 'shoot_web' | 'hunt_tangled' | 'rappel_silk' | 'ground_scuttle' = 'appear_silk';
+  spiderTimer = 2.5;
+  spiderClimbPitch = 0;
+  spiderRearUp = 0;
+  spiderShootTimer = 0;
+  spiderThreadAnchor?: { x: number; y: number; z?: number };
+  spiderSwingAngle = 0;
+  spiderSwingTargetAngle = 0;
+  spiderSwingRadius = 180;
+  spiderSwingDestRadius = 180;
+  spiderSwingProgress = 0;
+  spiderSwingDuration = 1.8;
+  spiderDestTreeIndex = 0;
+  spiderTreeIndex = 0;
+  spiderBranchIndex = 0;
+  spiderTargetBranchIdx?: number;
+  spiderBranchU = 0;
+  spiderBranchDir = 1;
+  spiderTargetBird?: Bird;
+  spiderSurfaceAngle = 0;
+  private spiderSurfaceAngularVel = 0.85;
   private spiderT = 0;
-  private wyvernState: 'stalk' | 'swoop' | 'recover' = 'stalk';
-  private wyvernTimer = 4.0;
+  private wyvernState: 'stalk' | 'lock' | 'swoop' | 'recover' = 'stalk';
+  private wyvernTimer = 1.2;
   private wyvernTargetX = 500;
   private wyvernTargetY = 400;
+  isTinyHornet = false;
+  private hornetTarget?: Bird;
+  private hornetStingCd = 0;
   private hawkState: 'circle' | 'swoop' | 'climb' = 'circle';
   private hawkCircleCenterX = 500;
   private hawkCircleCenterY = 170;
@@ -1288,13 +2355,31 @@ export class Predator {
   private hawkSwoopTimer = 2.2;
   private hawkClimbTimer = 1.6;
   private hawkLockedBird?: Bird;
-  private snakeState: 'stalk' | 'hide' | 'strike' | 'recover' = 'stalk';
-  private snakeTimer = 2.5;
-  private snakeTarget?: Bird;
-  private snakeRattleT = 0;
+  snakeState: 'appear_treetop' | 'climb_trunk' | 'slither_branch' | 'hide' | 'coil_aim' | 'strike' | 'recover' | 'switch_tree' = 'appear_treetop';
+  snakeTimer = 2.5;
+  snakeTarget?: Bird;
+  snakeRattleT = 0;
+  snakeClimbPitch = 0;
+  snakeTreeIndex = 0;
+  snakeBranchIndex = 0;
+  snakeBranchU = 0;
+  snakeBranchDir = 1;
+  snakeClimbDir = 1;
+  snakeAimOrigin: 'trunk' | 'branch' | 'ground' = 'branch';
+  private snakeStrikeVx = 0;
+  private snakeStrikeVy = 0;
   vultureState: 'active' | 'dormant' = 'active';
-  vultureTimer = 10.0;
+  vultureTimer = 8.0;
   vultureHitCount = 0;
+  vultureHitsThreshold = 3 + Math.floor(Math.random() * 4);
+  vultureLandX = 400;
+  vultureLandY = 580;
+  vultureLanded = false;
+  vultureVx = 0;
+  vultureVy = 0;
+  vultureLunging = false;
+  private vultureTarget?: Bird;
+  private vultureRetargetT = 0;
   private batTimer = 0;
   private batSwoop = false;
   private batTarget?: Bird;
@@ -1308,8 +2393,10 @@ export class Predator {
     if (kind === 'glutton') {
       this.maxFoods = Math.min(22, Math.max(12, Math.round(hp * 0.9)));
     }
-    if (kind === 'bombardier') {
-      this.missileCooldown = Math.max(2.8, 5.0 - (scene.level - 1) * 0.15);
+    if (kind === 'bombardier' || kind === 'drone') {
+      this.missileCooldown = kind === 'drone'
+        ? Math.max(1.8, 3.0 - (scene.level - 1) * 0.1)
+        : Math.max(2.8, 5.0 - (scene.level - 1) * 0.15);
     }
     if (kind === 'bat') {
       const spawnX = Math.random() < 0.5 ? -80 : W + 80;
@@ -1331,13 +2418,13 @@ export class Predator {
       this.flip = flip;
       this.spr = spr;
       this.spr.setScale(hp > 30 ? 1.7 : 1.2);
-    } else if (kind === 'vulture' || kind === 'bombardier') {
+    } else if (kind === 'vulture' || kind === 'bombardier' || kind === 'drone') {
       const spawnX = Math.random() < 0.5 ? -80 : W + 80;
       const spawnY = Phaser.Math.Between(130, 240);
       const spr = scene.add.container(spawnX, spawnY).setDepth(14);
       const flip = scene.add.container(0, 0);
       spr.add(flip);
-      const tex = kind === 'bombardier' ? 'enemy_bombardier' : 'enemy_vulture_active';
+      const tex = kind === 'bombardier' || kind === 'drone' ? 'enemy_bombardier' : 'enemy_vulture_active';
       const body = scene.add.image(0, 0, tex);
       flip.add(body);
       const dummyWing = scene.add.image(0, 0, 'seed').setVisible(false);
@@ -1355,16 +2442,33 @@ export class Predator {
         this.wing = f.wing;
         this.flip = f.flip;
         this.spr = f.spr;
-        this.spr.setScale(kind === 'wyvern' ? 1.85 : 1.5);
+        this.spr.setScale(kind === 'wyvern' ? 1.85 : kind === 'hawk' ? 3.40 : 1.4);
       } else {
         let spawnX = Math.random() < 0.5 ? -60 : W + 60;
         let spawnY = 590;
         if (kind === 'snake') {
-          spawnX = Phaser.Math.Between(600, 780);
-          spawnY = 140;
+          const trees = scene.currentLayout?.trees;
+          const treeIdx = (trees && trees.length > 0) ? Math.floor(Math.random() * trees.length) : 0;
+          const tree = trees ? trees[treeIdx] : undefined;
+          this.snakeTreeIndex = treeIdx;
+          spawnX = tree ? tree.trunkX : 220;
+          spawnY = tree ? (tree.topY ?? 180) - 25 : 140;
+          this.snakeState = 'appear_treetop';
+          this.snakeTimer = 2.2;
+          this.snakeClimbPitch = Math.PI / 2;
+          this.dir = Math.random() < 0.5 ? 1 : -1;
         } else if (kind === 'spider') {
-          spawnX = Phaser.Math.Between(200, W - 200);
-          spawnY = -40;
+          const trees = scene.currentLayout?.trees;
+          const treeIdx = (trees && trees.length > 0) ? Math.floor(Math.random() * trees.length) : 0;
+          const tree = trees ? trees[treeIdx] : undefined;
+          this.spiderTreeIndex = treeIdx;
+          spawnX = tree ? tree.trunkX : 220;
+          spawnY = -35;
+          this.spiderState = 'appear_silk';
+          this.spiderTimer = 2.6;
+          this.spiderThreadAnchor = { x: spawnX, y: -45 };
+          this.spiderClimbPitch = Math.PI / 2;
+          this.dir = Math.random() < 0.5 ? 1 : -1;
         } else if (kind === 'raccoon') {
           spawnX = 720;
           spawnY = 580;
@@ -1379,6 +2483,8 @@ export class Predator {
         this.spr = p.spr;
         if (kind === 'spider') this.spr.setScale(1.2);
         if (kind === 'glutton') this.spr.setScale(1.1);
+        if (kind === 'cat') this.spr.setScale(1.45);
+        if (kind === 'snake') this.spr.setScale(1.40);
       }
     }
     this.bar = scene.add.graphics().setDepth(15);
@@ -1388,7 +2494,7 @@ export class Predator {
 
   get radius() {
     switch (this.kind) {
-      case 'wyvern': return 78;
+      case 'wyvern': return this.isTinyHornet ? 34 : 78;
       case 'hawk': return 62;
       case 'crow': return 48;
       case 'cat': return 45;
@@ -1398,6 +2504,7 @@ export class Predator {
       case 'weasel': return 40;
       case 'glutton': return 52;
       case 'bombardier': return 48;
+      case 'drone': return 40;
       case 'vulture': return 50;
       case 'bat': return 42;
     }
@@ -1407,49 +2514,109 @@ export class Predator {
     this.vultureState = 'dormant';
     this.vultureTimer = 6.0;
     this.vultureHitCount = 0;
+    this.vultureLanded = false;
+    // Pick any surface (tree branch, tree trunk, or ground) to fly to before clamping shut & regenerating
+    const trees = this.scene.currentLayout?.trees ?? [];
+    const surfaces: { x: number; y: number }[] = [];
+    for (const tr of trees) {
+      surfaces.push({ x: tr.trunkX, y: Phaser.Math.Between(Math.round((tr.topY ?? 230) + 60), 520) });
+      for (const br of tr.branches) {
+        if ((br.depth ?? 0) >= -0.05) {
+          surfaces.push({
+            x: Phaser.Math.Linear(br.from[0], br.x, 0.45),
+            y: Phaser.Math.Linear(br.from[1], br.y, 0.45) - 18,
+          });
+        }
+      }
+    }
+    surfaces.push({ x: Phaser.Math.Clamp(this.spr.x, 140, W - 140), y: 580 });
+    let best = surfaces[0];
+    let bd = Infinity;
+    for (const sf of surfaces) {
+      const d = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, sf.x, sf.y);
+      if (d < bd) {
+        bd = d;
+        best = sf;
+      }
+    }
+    this.vultureLandX = best.x;
+    this.vultureLandY = best.y;
     this.body.setTexture('enemy_vulture_dormant');
-    this.scene.burst(this.spr.x, this.spr.y, 0x38bdf8, 20);
-    this.scene.floatText(this.spr.x, this.spr.y - 50, '😴 FULL & SAVORING! (DO NOT HIT!)', '#38bdf8', '#082f49');
-    this.scene.toast('The Gourmet Vulture entered a food coma! STOP attacking or you will heal him!');
+    this.scene.floatText(this.spr.x, this.spr.y - 50, '🪲 RETREATING TO LAND!', '#fbbf24', '#78350f');
   }
 
   enterVultureActive() {
     this.vultureState = 'active';
-    this.vultureTimer = 10.0;
+    this.vultureTimer = 7.0 + Math.random() * 3.0;
     this.vultureHitCount = 0;
+    this.vultureLanded = false;
     this.body.setTexture('enemy_vulture_active');
     this.scene.burst(this.spr.x, this.spr.y, 0xef4444, 20);
-    this.scene.floatText(this.spr.x, this.spr.y - 50, '🔥 HUNGRY AGAIN! CARVING TIME! 🔥', '#f87171', '#450a0a');
-    this.scene.toast('The Gourmet Vulture woke up! ATTACK NOW before he rests again!');
+    this.scene.floatText(this.spr.x, this.spr.y - 50, '🪲 SHELL OPEN! ATTACK NOW! 🔥', '#f87171', '#450a0a');
+    this.scene.toast('The Titan Scarab opened its wings! ATTACK NOW before it retreats to regenerate!');
   }
 
   hit(dmg: number, fromX: number, fromY: number) {
     if (this.dying) return;
     if (this.kind === 'glutton') {
       this.stun = 0.2;
-      this.scene.toast('Gorgon is immune to weapons! Feed him until he bursts!');
+      this.scene.toast('The Black Bear is immune to weapons! Feed it until it falls into a food-coma!');
       this.scene.floatText(this.spr.x, this.spr.y - 30, 'IMMUNE! FEED ME!', '#fbbf24', '#78350f');
       playWeaponSound(0);
       return;
     }
     if (this.kind === 'vulture') {
-      if (this.vultureState === 'dormant') {
+      if (this.vultureState === 'dormant' && this.vultureLanded) {
         const healAmt = 15;
         this.hp = Math.min(this.maxHp, this.hp + healAmt);
         this.scene.burst(this.spr.x, this.spr.y, 0x22c55e, 16);
         this.scene.floatText(this.spr.x, this.spr.y - 45, `⚠️ HEALED! +${healAmt} HP 💚`, '#4ade80', '#14532d');
-        this.scene.toast('Cease fire! Attacking the Gourmet Vulture while resting heals him!');
+        this.scene.toast('Cease fire! Attacking the Titan Scarab while regenerating heals it!');
         playWeaponSound(0);
         return;
       }
-      this.vultureHitCount++;
-      if (this.vultureHitCount >= 7) {
-        this.enterVultureDormant();
+    }
+    if (this.kind === 'weasel' && this.weaselState === 'burrow') {
+      return;
+    }
+    if (this.kind === 'cat' && this.catState === 'groom') {
+      this.catState = 'cursor_cling';
+      this.catGroomT = 0;
+      this.catClingShake = 0;
+      this.catClingGrabbed = false;
+      const ptr = this.scene.input.activePointer;
+      this.catClingLastX = ptr?.x ?? fromX;
+      this.catClingLastY = ptr?.y ?? fromY;
+      try {
+        const dme = window.DeviceMotionEvent as any;
+        if (dme && typeof dme.requestPermission === 'function') {
+          dme.requestPermission().catch(() => {});
+        }
+      } catch {
+        // Ignore if not supported
       }
+      this.scene.burst(this.spr.x, this.spr.y, 0xfef08a, 10);
+      this.scene.floatText(this.spr.x, this.spr.y - 42, '😾 *HISSS!* WEAPON STOLEN!', '#fca5a5', '#7f1d1d');
+      this.scene.toast('The cat latched onto your weapon! Shake your cursor (or grab the cat & shake on mobile)!');
+      return;
+    }
+    if (this.kind === 'cat' && this.catState === 'cursor_cling') {
+      this.scene.floatText(this.spr.x, this.spr.y - 36, '😾 *CLING!* SHAKE CURSOR!', '#fca5a5', '#7f1d1d');
+      return;
     }
     this.hp -= dmg;
     playPredatorHurtSound();
     this.stun = 0.16;
+    if (this.kind === 'weasel' && this.hp > 0 && this.weaselBurrowCd <= 0 && this.weaselState !== 'lunge') {
+      const prey = this.scene.pickPredatorTarget(this);
+      this.weaselState = 'burrow';
+      this.weaselTimer = 0.85;
+      this.weaselBurrowCd = 5.0;
+      this.weaselTargetX = prey
+        ? Phaser.Math.Clamp(prey.spr.x, 80, W - 80)
+        : Phaser.Math.Clamp(this.spr.x + (this.spr.x < W / 2 ? 280 : -280), 80, W - 80);
+      this.scene.burst(this.spr.x, 606, 0x78553a, 12);
+    }
     if (this.kind === 'hawk' && this.hawkState === 'swoop') {
       this.hawkState = 'climb';
       this.hawkClimbTimer = 1.4;
@@ -1480,7 +2647,9 @@ export class Predator {
 
   private moveTo(tx: number, ty: number, speed: number, dt: number) {
     const lvlScale = 1.0 + Math.min(0.35, Math.max(0, (this.scene.level - 1) * 0.025));
-    const effectiveSpeed = speed * lvlScale;
+    const frogSlow = (this.kind === 'hawk' || this.kind === 'bat' || this.kind === 'crow') && this.scene.hasCompanion('frog') ? 0.90 : 1;
+    const rlSpeed = this.scene.roguelikeState?.predatorSpeedMult ?? 1;
+    const effectiveSpeed = speed * lvlScale * frogSlow * rlSpeed;
     const d = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tx, ty);
     if (d < 8) return true;
     const vx = ((tx - this.spr.x) / d) * effectiveSpeed;
@@ -1518,9 +2687,19 @@ export class Predator {
       return;
     }
 
-    // health bar
+    // health bar (only visible when player has Hoot the Owl companion AND enemy is actually visible!)
     this.bar.clear();
-    if (this.hp < this.maxHp || (this.kind === 'vulture' && this.vultureState === 'dormant')) {
+    const enemyVisible =
+      this.spr.visible &&
+      this.spr.alpha >= 0.25 &&
+      this.spr.x >= 0 &&
+      this.spr.x <= W &&
+      this.spr.y >= 0 &&
+      this.spr.y <= H &&
+      !(this as any).occluded3D &&
+      !(this.kind === 'snake' && this.snakeState === 'hide') &&
+      !(this.kind === 'weasel' && this.weaselState === 'burrow');
+    if (this.scene.hasCompanion('owl') && enemyVisible) {
       const w = 70;
       this.bar.fillStyle(0x000000, 0.5);
       this.bar.fillRoundedRect(this.spr.x - w / 2, this.spr.y - this.radius - 14, w, 9, 4);
@@ -1529,18 +2708,154 @@ export class Predator {
       this.bar.fillRoundedRect(this.spr.x - w / 2 + 1, this.spr.y - this.radius - 13, (w - 2) * Math.max(0, this.hp / this.maxHp), 7, 3);
     }
 
-    if (this.stun > 0) {
+    if (this.kind === 'vulture' && (this.vultureState === 'active' || this.vultureLanded)) {
+      this.vultureTimer -= dt;
+    }
+    const anySelf = this as any;
+    if ((anySelf.frogFallT ?? 0) > 0) {
+      anySelf.frogFallT -= dt;
+      this.spr.x = Phaser.Math.Clamp(this.spr.x + (anySelf.frogKnockVx ?? 0) * dt, 60, W - 60);
+      this.spr.y += (anySelf.frogKnockVy ?? 0) * dt;
+      anySelf.frogKnockVy = (anySelf.frogKnockVy ?? 0) + 980 * dt;
+      anySelf.frogKnockVx = (anySelf.frogKnockVx ?? 0) * 0.96;
+      if (this.spr.y >= 592) {
+        this.spr.y = 592;
+        anySelf.frogKnockVy = 0;
+        anySelf.frogKnockVx = 0;
+        anySelf.frogFallT = 0;
+        this.spr.rotation = 0;
+        this.scene.burst(this.spr.x, 592, 0xa3e635, 5);
+      } else if (this.spr.y <= 60) {
+        this.spr.y = 60;
+        anySelf.frogKnockVy = Math.max(0, anySelf.frogKnockVy);
+      }
+      return;
+    }
+    if (this.stun > 0 && !(this.kind === 'cat' && this.catState === 'cursor_cling')) {
       this.stun -= dt;
-      this.spr.x += this.kx * dt;
-      this.spr.y += this.ky * dt;
+      const isSurfaceAnchored =
+        (this.kind === 'spider' && (this.spiderState === 'crawl_branch' || this.spiderState === 'climb_trunk' || this.spiderState === 'shoot_web')) ||
+        (this.kind === 'snake' && (this.snakeState === 'climb_trunk' || this.snakeState === 'slither_branch' || this.snakeState === 'hide' || this.snakeState === 'coil_aim')) ||
+        (this.kind === 'cat' && (this.catState === 'climb_trunk' || this.catState === 'branch')) ||
+        (this.kind === 'weasel' && (this.weaselState === 'climb_trunk' || this.weaselState === 'dash_branch'));
+
+      if (!isSurfaceAnchored) {
+        const stunGroundY = this.kind === 'glutton' ? 588 : this.kind === 'weasel' ? 594 : 590;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.kx * dt, 50, W - 50);
+        this.ky += 880 * dt;
+        this.spr.y += this.ky * dt;
+        if (this.spr.y >= stunGroundY) {
+          this.spr.y = stunGroundY;
+          this.ky = 0;
+          this.spr.rotation = 0;
+          if (this.kind === 'cat') {
+            this.catLeaping = false;
+            this.catState = 'ground';
+            this.catSlopePitch = 0;
+          } else if (this.kind === 'weasel') {
+            this.weaselState = 'patrol';
+          }
+        } else if (this.spr.y < 40) {
+          this.spr.y = 40;
+          this.ky = Math.max(0, this.ky);
+        }
+      }
       this.kx *= 0.92;
-      this.ky *= 0.92;
-      this.spr.x = Phaser.Math.Clamp(this.spr.x, -100, W + 100);
-      this.spr.y = Phaser.Math.Clamp(this.spr.y, 40, 600);
       return;
     }
     if (this.pause > 0) {
       this.pause -= dt;
+      // Never freeze cat or bear suspended in mid-air during pause!
+      if (this.kind === 'cat' && this.catLeaping) {
+        this.spr.y += this.catVy * dt;
+        this.catVy += 840 * dt;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.catVx * dt, 50, W - 50);
+        if (this.spr.y >= 590) {
+          this.spr.y = 590;
+          this.spr.rotation = 0;
+          this.catLeaping = false;
+        }
+      } else if (this.kind === 'glutton' && !this.bearClimbingTree && (this.spr.y < 588 || this.bearJumpVy < 0)) {
+        this.bearJumpVy += 820 * dt;
+        this.spr.y += this.bearJumpVy * dt;
+        if (this.spr.y >= 588) {
+          this.spr.y = 588;
+          this.bearJumpVy = 0;
+        }
+      } else if (this.kind === 'weasel' && this.weaselState === 'lunge') {
+        this.weaselVy += 920 * dt;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.weaselVx * dt, 60, W - 60);
+        this.spr.y += this.weaselVy * dt;
+        if (this.spr.y >= 594) {
+          this.spr.y = 594;
+          this.weaselVx = 0;
+          this.weaselVy = 0;
+          this.weaselState = 'patrol';
+          this.weaselTimer = 0.6;
+        }
+      }
+      return;
+    }
+
+    // Goldie's Golden Decoy Egg: ALL enemies switch targets to the gleaming Golden Decoy Egg!
+    const decoy = (this.scene as any).activeDecoyEgg as { x: number; y: number } | undefined;
+    if (decoy) {
+      const tx = decoy.x;
+      const ty = decoy.y - 18;
+      const dx = tx - this.spr.x;
+      if (Math.abs(dx) > 4) this.dir = dx >= 0 ? 1 : -1;
+
+      if (this.kind === 'cat' || this.kind === 'weasel' || this.kind === 'glutton' || this.kind === 'raccoon') {
+        this.catLeaping = false;
+        this.catState = 'ground';
+        this.catSlopePitch = 0;
+        this.catTargetBranch = undefined;
+        this.bearClimbingTree = false;
+        this.weaselState = 'patrol';
+        this.spr.alpha = 1.0;
+        this.spr.rotation = 0;
+        if (this.spr.y < 590) {
+          this.spr.y = Math.min(592, this.spr.y + 380 * dt);
+        } else {
+          this.spr.y = 592;
+        }
+        const step = Math.sign(dx) * Math.min(Math.abs(dx), 185 * dt);
+        this.spr.x += step;
+        return;
+      }
+
+      if (this.kind === 'snake') {
+        this.spr.setAlpha(1.0);
+        const trees = this.scene.currentLayout?.trees;
+        const tree = trees?.[this.snakeTreeIndex];
+        if (this.spr.y < 568 && tree) {
+          this.snakeState = 'climb_trunk';
+          this.snakeClimbDir = 1;
+          this.spr.y = Math.min(592, this.spr.y + 165 * dt);
+          const uTr = Phaser.Math.Clamp((622 - this.spr.y) / 420, 0.05, 0.85);
+          this.spr.x = tree.trunkX + Math.sin(uTr * Math.PI * 2.0 * 2.8 + this.snakeTreeIndex * 1.7) * 26;
+          this.snakeClimbPitch = Math.PI / 2;
+        } else {
+          this.snakeState = 'switch_tree';
+          this.spr.y = 592;
+          this.snakeClimbPitch = 0;
+          this.spr.x += Math.sign(dx) * Math.min(Math.abs(dx), 175 * dt);
+        }
+        return;
+      }
+
+      if (this.kind === 'spider') {
+        this.spiderState = 'rappel_silk';
+        this.moveTo(tx, ty, 175, dt);
+        return;
+      }
+
+      // Aerial predators (hawk, bat, crow, wyvern, bombardier, vulture) dive straight for the Golden Decoy Egg!
+      if (this.kind === 'vulture') {
+        this.vultureState = 'active';
+        this.vultureLanded = false;
+      }
+      this.moveTo(tx, ty, 195, dt);
       return;
     }
 
@@ -1554,6 +2869,7 @@ export class Predator {
     else if (this.kind === 'weasel') this.updateWeasel(dt, t);
     else if (this.kind === 'glutton') this.updateGlutton(dt, t);
     else if (this.kind === 'bombardier') this.updateBombardier(dt, t);
+    else if (this.kind === 'drone') this.updateDrone(dt, t);
     else if (this.kind === 'vulture') this.updateVulture(dt);
     else if (this.kind === 'bat') this.updateBat(dt, t);
   }
@@ -1595,7 +2911,7 @@ export class Predator {
         }
       } else {
         // 60% chance to target a bird to swoop on
-        const victim = this.scene.nearestBird(this.spr.x, this.spr.y);
+        const victim = this.scene.pickPredatorTarget(this);
         if (victim && !victim.dead && Math.random() < 0.65) {
           this.batTarget = victim;
           this.batSwoop = true;
@@ -1617,7 +2933,7 @@ export class Predator {
       const py = this.targetPet.img?.y ?? (this.targetPet.flyer?.spr.y ?? 600);
       const reached = this.moveTo(px, py, 205, dt);
       if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, px, py) < 36) {
-        this.scene.hitCompanionPet(this.targetPet);
+        this.scene.hitCompanionPet(this.targetPet, 25);
         this.batSwoop = false;
         this.targetPet = undefined;
         this.batTimer = 4.0;
@@ -1646,65 +2962,82 @@ export class Predator {
   }
 
   private updateWyvern(dt: number, t: number) {
+    if (this.isTinyHornet) {
+      // Tiny Worker Hornet: chases a bird and stings it (3 stings = bird dies, shared across hornets)
+      this.hornetStingCd = Math.max(0, this.hornetStingCd - dt);
+      if (!this.hornetTarget || this.hornetTarget.dead || (this.hornetTarget as any).hidden) {
+        this.hornetTarget = this.scene.pickPredatorTarget(this);
+      }
+
+      if (!this.hornetTarget) {
+        const patrolX = W / 2 + Math.sin(t * 0.003 + this.phase) * 320;
+        const patrolY = 180 + Math.cos(t * 0.004 + this.phase) * 55;
+        this.moveTo(patrolX, patrolY, 170, dt);
+        return;
+      }
+
+      const tx = this.hornetTarget.spr.x + Math.sin(t * 0.012 + this.phase) * 18;
+      const ty = this.hornetTarget.spr.y + Math.cos(t * 0.015 + this.phase) * 14;
+      this.moveTo(tx, ty, 200, dt);
+
+      const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.hornetTarget.spr.x, this.hornetTarget.spr.y);
+      if (dist < 32 && this.hornetStingCd <= 0) {
+        this.hornetStingCd = 1.4;
+        this.hornetTarget.hornetStings += 1;
+        const stings = this.hornetTarget.hornetStings;
+        this.scene.burst(this.hornetTarget.spr.x, this.hornetTarget.spr.y, 0xf59e0b, 6);
+        if (stings >= 3) {
+          this.scene.killBird(this.hornetTarget, 'eaten');
+          this.scene.toast('A bird succumbed to hornet stings!');
+          this.scene.floatText(this.spr.x, this.spr.y - 26, '🐝 3/3 STUNG!', '#ef4444', '#450a0a');
+          this.hornetTarget = undefined;
+        } else {
+          this.scene.floatText(this.hornetTarget.spr.x, this.hornetTarget.spr.y - 24, `🐝 ${stings}/3`, '#fbbf24', '#451a03');
+        }
+      }
+      return;
+    }
+
+    // Queen Hornet: patrols canopy & lays tiny worker hornets instead of diving
     this.wyvernTimer -= dt;
+    const targetX = W / 2 + Math.sin(t * 0.0016 + this.phase) * 380;
+    const targetY = 125 + Math.cos(t * 0.0024 + this.phase) * 40;
+    this.moveTo(targetX, targetY, 155, dt);
 
-    if (this.wyvernState === 'stalk') {
-      // Sweeping glide in upper stratosphere, surveying flock
-      const targetX = W / 2 + Math.sin(t * 0.0016 + this.phase) * 380;
-      const targetY = 120 + Math.cos(t * 0.0025 + this.phase) * 50;
-      this.moveTo(targetX, targetY, 150, dt);
-
-      // Every 3-4 seconds, picks a target and dive-bombs!
-      if (this.wyvernTimer <= 0) {
-        this.wyvernTimer = 1.8;
-        this.wyvernState = 'swoop';
-        const tg = this.scene.nearestBird(this.spr.x, this.spr.y);
-        this.wyvernTargetX = tg ? tg.spr.x : Phaser.Math.Between(200, W - 200);
-        this.wyvernTargetY = tg ? Math.min(tg.spr.y, 560) : 480;
-        this.scene.cameras.main.shake(160, 0.004);
-        this.scene.floatText(this.spr.x, this.spr.y - 40, '🔥 APEX DIVE! 🔥', '#ef4444', '#7f1d1d');
-      }
-    } else if (this.wyvernState === 'swoop') {
-      // High-velocity diagonal dive leaving flame embers
-      if (Math.random() < 0.4) {
-        this.scene.burst(this.spr.x, this.spr.y, 0xf97316, 2);
-      }
-      const arrived = this.moveTo(this.wyvernTargetX, this.wyvernTargetY, 390, dt);
-      const b = this.scene.nearestBird(this.spr.x, this.spr.y);
-      if (b && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 60) {
-        this.scene.killBird(b, 'eaten');
-        this.scene.toast('The Elder Wyvern devoured a bird in a blazing dive!');
-      }
-      if (arrived || this.wyvernTimer <= 0 || this.spr.y >= 540) {
-        this.wyvernState = 'recover';
-        this.wyvernTimer = 1.4;
-      }
-    } else if (this.wyvernState === 'recover') {
-      // Powerful upward swoop back to the sky
-      const topX = this.dir > 0 ? W - 100 : 100;
-      this.moveTo(topX, 100, 260, dt);
-      if (this.wyvernTimer <= 0 || this.spr.y <= 130) {
-        this.wyvernState = 'stalk';
-        this.wyvernTimer = 3.5 + Math.random() * 2.0;
+    if (this.wyvernTimer <= 0) {
+      this.wyvernTimer = 1.5;
+      const activeMinions = this.scene.predators.filter((p) => !p.gone && !p.dying && p.isTinyHornet).length;
+      if (activeMinions < 8) {
+        const minion = new Predator(this.scene, 'wyvern', 4);
+        minion.isTinyHornet = true;
+        minion.spr.setPosition(this.spr.x, this.spr.y + 18);
+        minion.spr.setScale(0.65);
+        this.scene.predators.push(minion);
+        this.scene.burst(this.spr.x, this.spr.y + 12, 0xf59e0b, 5);
       }
     }
   }
 
   private updateHawk(dt: number, _t: number) {
     if (this.hawkState === 'circle') {
-      // 1. Fly continuously in circles overhead until it locks onto a bird
-      this.hawkAngle += this.hawkCircleDir * 1.85 * dt;
-      const targetX = this.hawkCircleCenterX + Math.cos(this.hawkAngle) * this.hawkCircleRadius;
-      const targetY = this.hawkCircleCenterY + Math.sin(this.hawkAngle) * (this.hawkCircleRadius * 0.55);
-
-      // Facing direction and wing bank tilt matching circular velocity vector
-      const vx = -Math.sin(this.hawkAngle) * this.hawkCircleDir;
-      const vy = Math.cos(this.hawkAngle) * this.hawkCircleDir * 0.55;
-      this.dir = vx > 0 ? 1 : -1;
-      this.spr.rotation = Phaser.Math.Clamp((vy / 1.5) * 0.45 * this.dir, -0.45, 0.45);
-
-      this.spr.x += (targetX - this.spr.x) * 6 * dt;
-      this.spr.y += (targetY - this.spr.y) * 6 * dt;
+      // 1. Soar smoothly across the upper sky in wide sweeping patrol passes (no tight figure-8 loops!)
+      if (!this.wx || this.wx < 100 || this.wx > W - 100) {
+        this.wx = this.spr.x < W / 2 ? Phaser.Math.Between(W - 320, W - 140) : Phaser.Math.Between(140, 320);
+        this.wy = Phaser.Math.Between(95, 195);
+      }
+      const dx = this.wx - this.spr.x;
+      const dy = this.wy - this.spr.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 28) {
+        this.wx = this.spr.x < W / 2 ? Phaser.Math.Between(W - 340, W - 140) : Phaser.Math.Between(140, 340);
+        this.wy = Phaser.Math.Between(95, 200);
+      } else {
+        const patrolSpeed = 165;
+        this.dir = dx >= 0 ? 1 : -1;
+        this.spr.x += (dx / dist) * patrolSpeed * dt;
+        this.spr.y += ((dy / dist) * patrolSpeed + Math.sin(_t * 0.0025 + this.phase) * 18) * dt;
+        this.spr.rotation = Phaser.Math.Linear(this.spr.rotation, (dy / dist) * 0.25 * this.dir, 0.12);
+      }
 
       // Periodically scan for birds to lock onto
       this.hawkScanTimer -= dt;
@@ -1724,7 +3057,7 @@ export class Predator {
           }
         } else {
           // Hawks circle high and are free to hunt and lock onto any bird!
-          const victim = this.scene.nearestBird(this.spr.x, this.spr.y);
+          const victim = this.scene.pickPredatorTarget(this);
           if (victim && !victim.dead) {
             // Locked onto a bird! Screech & prepare fast swoop
             this.hawkLockedBird = victim;
@@ -1753,7 +3086,7 @@ export class Predator {
         this.hawkSwoopTimer -= dt;
         const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, px, py);
         if (dist < 52 && !pet.fainted) {
-          this.scene.hitCompanionPet(pet);
+          this.scene.hitCompanionPet(pet, 35);
           this.hawkLockedPet = undefined;
           this.hawkState = 'climb';
           this.hawkClimbTimer = 1.3;
@@ -1833,151 +3166,1114 @@ export class Predator {
   }
 
   private updateCat(dt: number) {
-    if (this.catLeaping) {
-      this.spr.y += this.catVy * dt;
-      this.catVy += 840 * dt; // strong ballistic gravity
-      this.spr.x += this.dir * 380 * dt; // fast leap
-      this.spr.rotation = Phaser.Math.Clamp((this.catVy / 400) * 0.45 * this.dir, -0.65, 0.65);
-      const b = this.scene.nearestBird(this.spr.x, this.spr.y);
-      if (b && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 52) {
-        this.scene.killBird(b, 'eaten');
-        this.scene.toast('The cat caught a bird in a high-speed ambush leap!');
-        this.pause = 0.5;
+    const trees = this.scene.currentLayout?.trees ?? [];
+
+    // EASTER EGG: Clinging onto the player's weapon — shake cursor, grab & shake with finger, or shake phone!
+    if (this.catState === 'cursor_cling') {
+      const ptr = this.scene.input.activePointer;
+      const isTouch = (ptr as any)?.pointerType === 'touch';
+      if (isTouch) {
+        if (!ptr?.isDown) {
+          this.catClingGrabbed = false;
+        } else if (!this.catClingGrabbed && Phaser.Math.Distance.Between(ptr.x, ptr.y, this.spr.x, this.spr.y) < 105) {
+          this.catClingGrabbed = true;
+          this.catClingLastX = ptr.x;
+          this.catClingLastY = ptr.y;
+        }
       }
+      const followPointer = !isTouch || (ptr?.isDown && this.catClingGrabbed);
+      const px = followPointer ? Phaser.Math.Clamp(ptr?.x ?? this.spr.x, 45, W - 45) : this.spr.x;
+      const py = followPointer ? Phaser.Math.Clamp((ptr?.y ?? this.spr.y) + 20, 55, 590) : this.spr.y;
+      const dxPtr = px - this.spr.x;
+      if (Math.abs(dxPtr) > 6) this.dir = dxPtr >= 0 ? 1 : -1;
+      this.spr.x = Phaser.Math.Linear(this.spr.x, px, Math.min(1, dt * 28));
+      this.spr.y = Phaser.Math.Linear(this.spr.y, py, Math.min(1, dt * 28));
+      this.catSlopePitch = 0;
+
+      const curX = ptr?.x ?? px;
+      const curY = ptr?.y ?? py;
+      const moveDist = followPointer ? Math.hypot(curX - this.catClingLastX, curY - this.catClingLastY) : 0;
+      this.catClingLastX = curX;
+      this.catClingLastY = curY;
+      this.catClingShake = Math.max(0, this.catClingShake - 170 * dt);
+      if (moveDist > 10) {
+        this.catClingShake += moveDist;
+      }
+      this.catClingShake += this.scene.consumeCatDeviceShake();
+
+      if (this.catClingShake >= 1400) {
+        this.catClingShake = 0;
+        this.catState = 'leap';
+        this.catLeaping = true;
+        this.catTargetBranch = undefined;
+        this.catVx = Phaser.Math.Clamp((this.spr.x < W / 2 ? 1 : -1) * 260, -320, 320);
+        this.catVy = -180;
+        this.dir = this.catVx >= 0 ? 1 : -1;
+        this.scene.burst(this.spr.x, this.spr.y, 0xfef08a, 10);
+        this.scene.floatText(this.spr.x, this.spr.y - 30, '💨 *FLUNG OFF!*', '#fde047', '#451a03');
+      }
+      return;
+    }
+
+    // EASTER EGG: Rare self-grooming / paw-licking pause
+    if (this.catState === 'groom') {
+      this.catGroomT -= dt;
+      this.catSlopePitch = 0;
+      this.spr.rotation = 0;
+      if (this.catGroomT <= 0) {
+        this.catState = 'ground';
+      }
+      return;
+    }
+
+    if (this.catShakeT > 0) {
+      this.catShakeT -= dt;
+      this.spr.y = 590;
+      this.spr.rotation = 0;
+      this.catSlopePitch = 0;
+      this.catState = 'ground';
+      return;
+    }
+
+    if (this.catLeaping || this.catState === 'leap') {
+      this.catLeaping = true;
+      this.catState = 'leap';
+      this.catSlopePitch = 0;
+      this.spr.y += this.catVy * dt;
+      this.catVy += 840 * dt;
+      this.spr.x = Phaser.Math.Clamp(this.spr.x + this.catVx * dt, 50, W - 50);
+      this.spr.rotation = Phaser.Math.Clamp((this.catVy / 400) * 0.45 * this.dir, -0.65, 0.65);
+
+      if (this.catGrabbedBird) {
+        if (this.catGrabbedBird.dead) {
+          this.catGrabbedBird = undefined;
+        } else {
+          // Hold grabbed bird in paws while twisting from vertical to horizontal on the way down
+          this.catGrabbedBird.spr.x = this.spr.x + this.dir * 22;
+          this.catGrabbedBird.spr.y = this.spr.y + 8;
+        }
+      } else {
+        const b = this.scene.pickPredatorTarget(this);
+        if (b) {
+          const dxAir = b.spr.x - this.spr.x;
+          if (Math.abs(dxAir) > 16) this.dir = dxAir > 0 ? 1 : -1;
+          this.catVx += Math.sign(dxAir) * 140 * dt;
+          this.catVx = Phaser.Math.Clamp(this.catVx, -380, 380);
+          if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 62) {
+            this.catGrabbedBird = b;
+            this.catTargetBranch = undefined;
+            b.state = 'tangled';
+            this.scene.burst(b.spr.x, b.spr.y, 0xfef08a, 6);
+            this.scene.floatText(this.spr.x, this.spr.y - 34, '🐾 *GRAB!*', '#fde047', '#451a03');
+            this.catVy = Math.max(this.catVy, 80);
+            this.catVx *= 0.45;
+          }
+        }
+
+        // Land cleanly onto target branch on descent if jumping up into a tree!
+        if (!this.catGrabbedBird && this.catVy > 0 && this.catTargetBranch) {
+          const tTree = trees[this.catTargetBranch.treeIdx];
+          const tBr = tTree?.branches?.[this.catTargetBranch.branchIdx];
+          if (tTree && tBr) {
+            const pt = evaluateBranchPoint(tBr, this.catTargetBranch.branchU, tTree.branches);
+            if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, pt.x, pt.y - 10) < 28) {
+              this.catTreeIndex = this.catTargetBranch.treeIdx;
+              this.catBranchIndex = this.catTargetBranch.branchIdx;
+              this.catBranchU = this.catTargetBranch.branchU;
+              this.catBranchDir = 1;
+              this.catTargetBranch = undefined;
+              this.catLeaping = false;
+              this.catState = 'branch';
+              this.catVx = 0;
+              this.catVy = 0;
+              this.spr.x = pt.x;
+              this.spr.y = pt.y - 10;
+              this.spr.rotation = 0;
+              return;
+            }
+          }
+        }
+      }
+
       if (this.spr.y >= 590) {
         this.spr.y = 590;
         this.spr.rotation = 0;
         this.catLeaping = false;
-        this.pause = 0.4;
+        this.catState = 'ground';
+        this.catTargetBranch = undefined;
+        this.catSlopePitch = 0;
+        if (this.catGrabbedBird) {
+          if (!this.catGrabbedBird.dead) {
+            this.scene.burst(this.catGrabbedBird.spr.x, 580, 0xef4444, 12);
+            this.scene.killBird(this.catGrabbedBird, 'eaten');
+          }
+          this.catGrabbedBird = undefined;
+          this.catShakeT = 0.55; // Shake it off, then return to action!
+        } else {
+          this.pause = 0.2;
+        }
       }
       return;
     }
 
-    const tg = this.scene.nearestBird(this.spr.x, this.spr.y);
+    const tg = this.scene.pickPredatorTarget(this);
+
+    // Helper: find the globally best (tree, branch, u) point to hunt `tg`
+    const findBestTreeSpot = () => {
+      let best: { treeIdx: number; branchIdx: number; u: number; x: number; y: number; score: number } | undefined;
+      if (!tg || trees.length === 0) return best;
+      for (let ti = 0; ti < trees.length; ti++) {
+        const tr = trees[ti];
+        for (let bi = 0; bi < tr.branches.length; bi++) {
+          const br = tr.branches[bi];
+          for (const u of [0.3, 0.6, 0.9]) {
+            const pt = evaluateBranchPoint(br, u, tr.branches);
+            const distToPrey = Math.hypot(pt.x - tg.spr.x, pt.y - tg.spr.y);
+            // Prefer branches at or slightly above/level with prey, with a small travel penalty from cat
+            const travelPen = Math.abs(tr.trunkX - this.spr.x) * 0.18;
+            const score = distToPrey + travelPen;
+            if (!best || score < best.score) {
+              best = { treeIdx: ti, branchIdx: bi, u, x: pt.x, y: pt.y, score };
+            }
+          }
+        }
+      }
+      return best;
+    };
+
+    // CLIMBING A TREE TRUNK
+    if (this.catState === 'climb_trunk') {
+      const tree = trees[this.catTreeIndex] ?? trees[0];
+      if (!tree) {
+        this.catState = 'ground';
+        this.catSlopePitch = 0;
+        return;
+      }
+      this.spr.x = Phaser.Math.Linear(this.spr.x, tree.trunkX, Math.min(1, dt * 14));
+      this.spr.y += this.catClimbDir * 170 * dt;
+      this.catSlopePitch = this.catClimbDir < 0 ? 1.15 : -1.15;
+
+      if (tg && !tg.dead) {
+        const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y);
+        if (dist < 58) {
+          this.catGrabbedBird = tg;
+          tg.state = 'tangled';
+          this.scene.burst(tg.spr.x, tg.spr.y, 0xfef08a, 6);
+          this.scene.floatText(this.spr.x, this.spr.y - 34, '🐾 *GRAB!*', '#fde047', '#451a03');
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          this.catState = 'leap';
+          this.catLeaping = true;
+          this.catVx = this.dir * 80;
+          this.catVy = 60;
+          return;
+        }
+        // Pounce off trunk if prey is right below/beside us
+        if (tg.spr.y > 460 && Math.abs(tg.spr.x - this.spr.x) < 185 && this.spr.y > 380) {
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          this.catState = 'leap';
+          this.catLeaping = true;
+          this.catTargetBranch = undefined;
+          this.catVx = Phaser.Math.Clamp((tg.spr.x - this.spr.x) * 1.4, -320, 320);
+          this.catVy = -140;
+          return;
+        }
+      }
+
+      const bestSpot = findBestTreeSpot();
+      // If target dropped down near the ground or moved to another tree, climb down quickly
+      if (tg && (tg.spr.y > 460 || (bestSpot && bestSpot.treeIdx !== this.catTreeIndex && bestSpot.score + 75 < Math.hypot(tree.trunkX - tg.spr.x, this.spr.y - tg.spr.y)))) {
+        this.catClimbDir = 1;
+      } else if (tree.branches.length > 0) {
+        let bestGoalIdx = -1;
+        let bestScore = Infinity;
+        for (let i = 0; i < tree.branches.length; i++) {
+          const midPt = evaluateBranchPoint(tree.branches[i], 0.65, tree.branches);
+          const score = tg
+            ? Math.hypot(midPt.x - tg.spr.x, midPt.y - tg.spr.y)
+            : Math.abs(midPt.y - this.spr.y);
+          if (score < bestScore) {
+            bestScore = score;
+            bestGoalIdx = i;
+          }
+        }
+        if (bestGoalIdx >= 0) {
+          let rootIdx = bestGoalIdx;
+          let guard = 0;
+          while (tree.branches[rootIdx]?.parentBranchIndex !== undefined && guard++ < 6) {
+            rootIdx = tree.branches[rootIdx].parentBranchIndex!;
+          }
+          const rootBr = tree.branches[rootIdx];
+          if (rootBr) {
+            const dyRoot = rootBr.from[1] - this.spr.y;
+            if (Math.abs(dyRoot) <= 22 && (!tg || tg.spr.y <= 460)) {
+              this.catBranchIndex = rootIdx;
+              this.catBranchU = 0.05;
+              this.catBranchDir = 1;
+              this.catState = 'branch';
+              return;
+            }
+            this.catClimbDir = dyRoot < 0 ? -1 : 1;
+          }
+        }
+      }
+
+      const minY = (tree.topY ?? 170) + 28;
+      if (this.spr.y <= minY) {
+        this.catClimbDir = 1;
+      } else if (this.spr.y >= 590) {
+        this.spr.y = 590;
+        this.catState = 'ground';
+        this.catSlopePitch = 0;
+      }
+      return;
+    }
+
+    // WALKING / PROWLING ALONG A TREE BRANCH
+    if (this.catState === 'branch') {
+      const tree = trees[this.catTreeIndex] ?? trees[0];
+      const br = tree?.branches?.[this.catBranchIndex];
+      if (!tree || !br) {
+        this.catState = 'climb_trunk';
+        this.catClimbDir = 1;
+        return;
+      }
+
+      const len = Math.hypot(br.x - br.from[0], br.y - br.from[1]) || 120;
+      // Check if we should grab or pounce at a nearby bird from this branch
+      if (tg && !tg.dead) {
+        const dxBr = tg.spr.x - this.spr.x;
+        const dyBr = tg.spr.y - this.spr.y;
+        const dist = Math.hypot(dxBr, dyBr);
+        if (dist < 56) {
+          this.catGrabbedBird = tg;
+          tg.state = 'tangled';
+          this.scene.burst(tg.spr.x, tg.spr.y, 0xfef08a, 6);
+          this.scene.floatText(this.spr.x, this.spr.y - 34, '🐾 *GRAB!*', '#fde047', '#451a03');
+          this.dir = dxBr >= 0 ? 1 : -1;
+          this.catState = 'leap';
+          this.catLeaping = true;
+          this.catVx = this.dir * 85;
+          this.catVy = 60;
+          return;
+        }
+        if (Math.abs(dxBr) < 195 && dyBr > -140 && dyBr < 185) {
+          if (Math.abs(dxBr) > 12) this.dir = dxBr > 0 ? 1 : -1;
+          this.catCrouchT += dt;
+          if (this.catCrouchT > 0.14) {
+            this.catCrouchT = 0;
+            this.catState = 'leap';
+            this.catLeaping = true;
+            this.catTargetBranch = undefined;
+            const heightUp = Math.max(45, this.spr.y - tg.spr.y + 24);
+            this.catVy = dyBr < 0 ? -Math.min(440, Math.sqrt(2 * 840 * heightUp)) : -180;
+            const tPeak = Math.abs(this.catVy) / 840 + 0.18;
+            this.catVx = Phaser.Math.Clamp(dxBr / tPeak, -360, 360);
+            this.dir = this.catVx >= 0 ? 1 : -1;
+            this.scene.burst(this.spr.x, this.spr.y, 0x1f2937, 6);
+          }
+          return;
+        }
+        // If prey is on/near the ground far away, drop off the branch toward it instead of backtracking
+        if (tg.spr.y > 460 && Math.abs(dxBr) >= 160) {
+          this.catCrouchT = 0;
+          this.catState = 'leap';
+          this.catLeaping = true;
+          this.catTargetBranch = undefined;
+          this.dir = dxBr >= 0 ? 1 : -1;
+          this.catVx = this.dir * 220;
+          this.catVy = -140;
+          return;
+        }
+      }
+
+      this.catCrouchT = 0;
+
+      // Graph-based branch pathfinding toward prey
+      const bestSpot = findBestTreeSpot();
+      let desiredDir = this.catBranchDir;
+      let holdOnBranch = false;
+
+      if (bestSpot && tg) {
+        // Tree-to-tree leap: if the best branch is on ANOTHER tree within feline leap range, jump across!
+        if (bestSpot.treeIdx !== this.catTreeIndex && this.catBranchU > 0.35) {
+          const dxTree = bestSpot.x - this.spr.x;
+          const dyTree = (bestSpot.y - 10) - this.spr.y;
+          if (Math.abs(dxTree) < 215 && dyTree > -115 && dyTree < 145) {
+            this.catState = 'leap';
+            this.catLeaping = true;
+            this.catTargetBranch = { treeIdx: bestSpot.treeIdx, branchIdx: bestSpot.branchIdx, branchU: bestSpot.u };
+            const heightUp = Math.max(40, this.spr.y - (bestSpot.y - 10) + 22);
+            this.catVy = dyTree < 0 ? -Math.min(440, Math.sqrt(2 * 840 * heightUp)) : -190;
+            const tFlight = Math.abs(this.catVy) / 840 + 0.16;
+            this.catVx = Phaser.Math.Clamp(dxTree / tFlight, -350, 350);
+            this.dir = this.catVx >= 0 ? 1 : -1;
+            this.scene.burst(this.spr.x, this.spr.y, 0x1f2937, 6);
+            return;
+          }
+        }
+
+        if (bestSpot.treeIdx === this.catTreeIndex) {
+          if (bestSpot.branchIdx === this.catBranchIndex) {
+            const du = bestSpot.u - this.catBranchU;
+            if (Math.abs(du) < 0.05) {
+              holdOnBranch = true;
+              const dxPrey = tg.spr.x - this.spr.x;
+              if (Math.abs(dxPrey) > 10) this.dir = dxPrey > 0 ? 1 : -1;
+            } else {
+              desiredDir = du > 0 ? 1 : -1;
+            }
+          } else {
+            // Trace ancestor chain of bestSpot.branchIdx
+            const chain: number[] = [];
+            let cur: number | undefined = bestSpot.branchIdx;
+            let guard = 0;
+            while (cur !== undefined && guard++ < 8) {
+              chain.unshift(cur);
+              cur = tree.branches[cur]?.parentBranchIndex;
+            }
+            const myPos = chain.indexOf(this.catBranchIndex);
+            if (myPos >= 0 && myPos < chain.length - 1) {
+              const nextChildIdx = chain[myPos + 1];
+              const childBr = tree.branches[nextChildIdx];
+              const sockU = childBr?.tSocket ?? 0.6;
+              if (Math.abs(this.catBranchU - sockU) <= 0.06) {
+                this.catBranchIndex = nextChildIdx;
+                this.catBranchU = 0.05;
+                this.catBranchDir = 1;
+                return;
+              }
+              desiredDir = sockU > this.catBranchU ? 1 : -1;
+            } else {
+              // Walk back toward parent/trunk to switch branches
+              desiredDir = -1;
+            }
+          }
+        } else {
+          // Different tree and too far to leap across: walk back to trunk to climb down
+          desiredDir = -1;
+        }
+      }
+
+      if (!holdOnBranch) {
+        this.catBranchDir = desiredDir;
+        this.catBranchU = Phaser.Math.Clamp(this.catBranchU + (145 / len) * dt * this.catBranchDir, 0, 1);
+      }
+
+      const pt = evaluateBranchPoint(br, this.catBranchU, tree.branches);
+      this.spr.x = pt.x;
+      this.spr.y = pt.y - 10;
+
+      const tx = Math.cos(pt.angle) * this.catBranchDir;
+      const ty = Math.sin(pt.angle) * this.catBranchDir;
+      if (!holdOnBranch && Math.abs(tx) > 0.08) this.dir = tx >= 0 ? 1 : -1;
+      this.catSlopePitch = holdOnBranch
+        ? 0
+        : Phaser.Math.Clamp(Math.atan2(-ty, Math.max(0.25, Math.abs(tx))), -0.75, 0.75);
+
+      if (this.catBranchU >= 0.98 && this.catBranchDir > 0) {
+        this.catBranchDir = -1;
+      } else if (this.catBranchU <= 0.02 && this.catBranchDir < 0) {
+        if (br.parentBranchIndex !== undefined) {
+          this.catBranchIndex = br.parentBranchIndex;
+          this.catBranchU = br.tSocket ?? 0.6;
+          this.catBranchDir = -1;
+        } else {
+          this.catState = 'climb_trunk';
+          this.catClimbDir = !tg || tg.spr.y > this.spr.y ? 1 : -1;
+        }
+      }
+      return;
+    }
+
+    // GROUND PATROL & HUNTING
+    this.catState = 'ground';
+    this.catSlopePitch = 0;
+    this.spr.y = 590;
+    this.spr.rotation = 0;
+
+    // Rare Easter Egg: sometimes stop on the ground to lick paws!
+    this.catGroomCd = Math.max(0, this.catGroomCd - dt);
+    if (this.catGroomCd <= 0 && (!tg || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) > 105)) {
+      if (Math.random() < 0.25 * dt) {
+        this.catState = 'groom';
+        this.catGroomT = Phaser.Math.FloatBetween(2.8, 4.2);
+        this.catGroomCd = Phaser.Math.FloatBetween(24, 38);
+        this.catCrouchT = 0;
+        return;
+      }
+    }
+
     if (!tg) {
-      if (this.moveTo(this.wx, 590, 130, dt)) this.wx = Phaser.Math.Between(100, W - 100);
+      this.catCrouchT = 0;
+      const dxPatrol = this.wx - this.spr.x;
+      if (Math.abs(dxPatrol) <= 14) {
+        this.wx = Phaser.Math.Between(100, W - 100);
+      } else {
+        this.dir = dxPatrol > 0 ? 1 : -1;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 130 * dt, 50, W - 50);
+      }
       return;
     }
 
     const dx = tg.spr.x - this.spr.x;
-    this.dir = dx > 0 ? 1 : -1;
+    if (Math.abs(dx) > 18) this.dir = dx > 0 ? 1 : -1;
 
-    // Sneaky crouch & aggressive ambush trigger
-    if (Math.abs(dx) < 340 && tg.spr.y < 540) {
+    // Ground-level pounce/bite if a bird is right in front of or underneath the cat!
+    if (tg.spr.y >= 520 && Math.abs(dx) < 64) {
+      this.scene.burst(tg.spr.x, tg.spr.y, 0xef4444, 12);
+      this.scene.killBird(tg, 'eaten');
+      this.catShakeT = 0.45;
+      return;
+    }
+
+    // Realistic mid-height ground pounce for low-flying birds (y >= 420, capped jump height!)
+    if (Math.abs(dx) < 240 && tg.spr.y < 540 && tg.spr.y >= 420) {
       this.catCrouchT += dt;
-      this.spr.setScale(1.15, 0.82); // crouches low in foliage
-      if (this.catCrouchT > 0.18) {
+      this.spr.setScale(1.50, 1.10);
+      if (this.catCrouchT > 0.16) {
         this.catCrouchT = 0;
+        this.catState = 'leap';
         this.catLeaping = true;
-        this.catVy = -580;
-        this.spr.setScale(1.1, 1.1);
+        this.catTargetBranch = undefined;
+        const heightNeeded = Math.max(75, 590 - tg.spr.y + 28);
+        this.catVy = -Math.min(500, Math.sqrt(2 * 840 * heightNeeded));
+        const flightTime = Math.max(0.35, (2 * Math.abs(this.catVy)) / 840);
+        const leadX = (tg.spr.x + ((tg as any).vx ?? 0) * 0.22) - this.spr.x;
+        this.catVx = Phaser.Math.Clamp(leadX / (flightTime * 0.58), -360, 360);
+        this.dir = this.catVx >= 0 ? 1 : -1;
+        this.spr.setScale(1.45, 1.45);
         this.scene.burst(this.spr.x, this.spr.y, 0x1f2937, 8);
-        this.scene.floatText(this.spr.x, this.spr.y - 20, 'POUNCE!', '#f59e0b', '#451a03');
       }
       return;
     }
 
+    // For higher birds (y < 420), jump onto a low branch or climb the best tree!
+    if (tg.spr.y < 420 && trees.length > 0) {
+      let bestTreeIdx = 0;
+      let bestScore = Infinity;
+      let jumpBranch: { treeIdx: number; branchIdx: number; branchU: number; x: number; y: number } | undefined;
+
+      for (let ti = 0; ti < trees.length; ti++) {
+        const tr = trees[ti];
+        const score = Math.abs(tr.trunkX - tg.spr.x) + Math.abs(tr.trunkX - this.spr.x) * 0.35;
+        if (score < bestScore) {
+          bestScore = score;
+          bestTreeIdx = ti;
+        }
+        // Check if any low branch on this tree is directly jumpable from the ground
+        for (let bi = 0; bi < tr.branches.length; bi++) {
+          const b = tr.branches[bi];
+          const pt = evaluateBranchPoint(b, 0.45, tr.branches);
+          if (pt.y >= 425 && pt.y <= 535 && Math.abs(pt.x - this.spr.x) < 155) {
+            if (!jumpBranch || Math.abs(pt.x - tg.spr.x) < Math.abs(jumpBranch.x - tg.spr.x)) {
+              jumpBranch = { treeIdx: ti, branchIdx: bi, branchU: 0.45, x: pt.x, y: pt.y - 10 };
+            }
+          }
+        }
+      }
+
+      if (jumpBranch) {
+        this.catCrouchT += dt;
+        if (this.catCrouchT > 0.15) {
+          this.catCrouchT = 0;
+          this.catState = 'leap';
+          this.catLeaping = true;
+          this.catTargetBranch = { treeIdx: jumpBranch.treeIdx, branchIdx: jumpBranch.branchIdx, branchU: jumpBranch.branchU };
+          const heightNeeded = Math.max(70, 590 - jumpBranch.y + 18);
+          this.catVy = -Math.min(500, Math.sqrt(2 * 840 * heightNeeded));
+          const tUp = Math.abs(this.catVy) / 840;
+          this.catVx = Phaser.Math.Clamp((jumpBranch.x - this.spr.x) / (tUp + 0.15), -340, 340);
+          this.dir = this.catVx >= 0 ? 1 : -1;
+          this.scene.burst(this.spr.x, this.spr.y, 0x1f2937, 6);
+        }
+        return;
+      }
+
+      const targetTree = trees[bestTreeIdx];
+      const dxTree = targetTree.trunkX - this.spr.x;
+      this.catCrouchT = 0;
+      if (Math.abs(dxTree) <= 22) {
+        this.catTreeIndex = bestTreeIdx;
+        this.catState = 'climb_trunk';
+        this.catClimbDir = -1;
+        this.spr.x = targetTree.trunkX;
+        return;
+      }
+      this.dir = dxTree > 0 ? 1 : -1;
+      this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 145 * dt, 50, W - 50);
+      return;
+    }
+
     this.catCrouchT = 0;
-    this.spr.setScale(1.1, 1.1);
-    this.spr.x += this.dir * 175 * dt;
+    this.spr.setScale(1.45, 1.45);
+    if (Math.abs(dx) > 14) {
+      this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 145 * dt, 50, W - 50);
+    }
   }
 
   private updateSnake(dt: number, t: number) {
-    // Tree Viper strictly stays on the tree branches and trunk!
-    const treeX = this.spr.x < W / 2 ? 160 : 1120;
-    const treeSpots = this.scene.spots.filter((s) => Math.abs(s.x - treeX) < 290);
-    const homeSpot = treeSpots[0] ?? { x: treeX, y: 380 };
+    const trees = this.scene.currentLayout?.trees;
+    if (!trees || trees.length === 0) return;
+    const tree = trees[this.snakeTreeIndex] ?? trees[0];
 
-    if (this.snakeState === 'stalk') {
-      // 1. Stalking: Slithers along tree boughs toward a perched or branch-near bird
-      this.spr.setAlpha(1.0);
-      const treeBirds = this.scene.birds.filter(
-        (b) => !b.dead && Math.abs(b.spr.x - treeX) < 250 && b.spr.y >= 260 && b.spr.y <= 560
-      );
-      const tg = treeBirds.length > 0 ? treeBirds[0] : undefined;
-      this.snakeTarget = tg;
+    // Pick the best live player animal to hunt, strongly preferring animals reachable from high branches on this tree!
+    const pickBestPreyForTree = (): Bird | undefined => {
+      let best: Bird | undefined;
+      let bestScore = Infinity;
+      for (const b of this.scene.birds) {
+        if (b.dead || (b as any).hidden) continue;
+        // Find minimum distance from any branch tip on this tree to the bird
+        let minBrCost = Math.hypot(b.spr.x - tree.trunkX, b.spr.y - 340);
+        for (const br of tree.branches) {
+          const d = Math.hypot(b.spr.x - br.x, b.spr.y - br.y);
+          // High-ground bonus: branches at or above the bird's height make diving air-strikes much easier!
+          const heightBonus = br.y <= b.spr.y + 45 ? -45 : (br.y - b.spr.y) * 0.65;
+          const cost = d + heightBonus;
+          if (cost < minBrCost) minBrCost = cost;
+        }
+        // Prefer perched birds or birds flying in this tree's half of the sky
+        const restedBonus = b.state === 'rest' ? -55 : 0;
+        const score = minBrCost + restedBonus;
+        if (score < bestScore) {
+          bestScore = score;
+          best = b;
+        }
+      }
+      return best;
+    };
 
-      let targetX = homeSpot.x;
-      let targetY = homeSpot.y;
-      if (tg) {
-        targetX = tg.spr.x > this.spr.x ? tg.spr.x - 45 : tg.spr.x + 45;
-        targetY = tg.spr.y + 4;
-      } else {
-        const patrolSpot = treeSpots[Math.floor((t * 0.0003) % treeSpots.length)] ?? homeSpot;
-        targetX = patrolSpot.x;
-        targetY = patrolSpot.y;
+    const trackedPrey = pickBestPreyForTree() ?? this.scene.pickPredatorTarget(this, 9999);
+    this.snakeTarget = trackedPrey;
+
+    // Tick down branch-avoidance cooldown so the viper never loops onto an empty branch tip it just checked
+    if (((this as any).snakeAvoidBranchTimer ?? 0) > 0) {
+      (this as any).snakeAvoidBranchTimer = Math.max(0, (this as any).snakeAvoidBranchTimer - dt);
+      if ((this as any).snakeAvoidBranchTimer <= 0) {
+        (this as any).snakeAvoidBranchIdx = -1;
+      }
+    }
+
+    // Pathfinder: score ALL branches on `tree` (including child sub-branches!) by high-ground advantage & horizontal reach
+    // Returns both `goalBranchIdx` (the target branch or sub-branch) and `rootBranchIdx` (the trunk-attached entry branch).
+    const findBestBranchPath = (): { goalBranchIdx: number; rootBranchIdx: number; bestScore: number } => {
+      if (!tree.branches || tree.branches.length === 0) {
+        return { goalBranchIdx: -1, rootBranchIdx: -1, bestScore: Infinity };
+      }
+      const tx = trackedPrey ? trackedPrey.spr.x : W / 2;
+      const ty = trackedPrey ? trackedPrey.spr.y : 300;
+      const inwardDir = tree.trunkX < W / 2 ? 1 : -1;
+      const avoidIdx = ((this as any).snakeAvoidBranchTimer ?? 0) > 0 ? ((this as any).snakeAvoidBranchIdx ?? -1) : -1;
+
+      let goalIdx = 0;
+      let bestScore = Infinity;
+      for (let i = 0; i < tree.branches.length; i++) {
+        const br = tree.branches[i];
+        const dx = Math.abs(br.x - tx);
+        const dy = br.y - ty; // negative means branch is ABOVE the bird (high ground!)
+        // Strong high-ground preference: being above the bird (-180 <= dy <= 35) gives a big bonus;
+        // being below the bird (dy > 35) is heavily penalized because jumping upward fights gravity!
+        const heightScore = dy <= 35 ? Math.max(-70, dy * 0.35) - 55 : dy * 1.95;
+        // Bonus for inward-reaching branches & child sub-branches that extend out into the flight lanes
+        const reachInward = (br.x - tree.trunkX) * inwardDir;
+        const reachBonus = -Math.max(0, reachInward) * 0.35;
+        const avoidPenalty = i === avoidIdx ? 290 : br.parentBranchIndex === avoidIdx ? 160 : 0;
+        const score = dx + heightScore + reachBonus + avoidPenalty;
+        if (score < bestScore) {
+          bestScore = score;
+          goalIdx = i;
+        }
       }
 
-      // Constrain firmly within tree canopy & branch bounds
-      const minX = treeX === 160 ? 60 : 860;
-      const maxX = treeX === 160 ? 385 : 1210;
-      targetX = Phaser.Math.Clamp(targetX, minX, maxX);
-      targetY = Phaser.Math.Clamp(targetY, 300, 550);
-
-      this.moveTo(targetX, targetY, 95, dt);
-
-      this.snakeTimer -= dt;
-      const dist = tg ? Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) : 999;
-      if ((tg && dist < 120) || this.snakeTimer <= 0) {
-        // Enters stealth camouflage in the tree foliage!
-        this.snakeState = 'hide';
-        this.snakeTimer = 2.0;
-        this.snakeRattleT = 0;
-        this.spr.setAlpha(0.22);
+      // Walk parent pointers up to find the root branch attached to the trunk
+      let rootIdx = goalIdx;
+      let guard = 0;
+      while (tree.branches[rootIdx]?.parentBranchIndex !== undefined && guard++ < 6) {
+        rootIdx = tree.branches[rootIdx].parentBranchIndex!;
       }
-    } else if (this.snakeState === 'hide') {
-      // 2. Hide / Camouflage: Coils in the leaves with subtle foliage rustle warning!
-      this.snakeTimer -= dt;
-      this.snakeRattleT -= dt;
+      return { goalBranchIdx: goalIdx, rootBranchIdx: rootIdx, bestScore };
+    };
 
-      // Subtle foliage vibration
-      this.flip.rotation = Math.sin(t * 0.035) * 0.14;
-      if (this.snakeRattleT <= 0) {
-        this.snakeRattleT = 0.5;
-        // Rustling green leaves near the tree branch
-        this.scene.burst(this.spr.x + Phaser.Math.Between(-15, 15), this.spr.y + Phaser.Math.Between(-10, 10), 0x22c55e, 4);
-        this.scene.floatText(this.spr.x, this.spr.y - 30, '🍃 *rustle...*', '#86efac', '#14532d');
+    // Helper: check if the snake can air-strike a bird from its current branch position
+    // (Requires being out on a branch with high-ground or close proximity so it doesn't waste jumps from the trunk!)
+    const findStrikeablePrey = (fromBranch: boolean): Bird | undefined => {
+      let bestBird: Bird | undefined;
+      let bestDist = Infinity;
+      for (const b of this.scene.birds) {
+        if (b.dead || (b as any).hidden) continue;
+        const d = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y);
+        if (!fromBranch) {
+          // On the trunk: only snap if a bird flies/perches right against the trunk bark at the same height!
+          // Otherwise, keep climbing onto the branches first!
+          if (d <= 72 && Math.abs(b.spr.y - this.spr.y) <= 42 && d < bestDist) {
+            bestDist = d;
+            bestBird = b;
+          }
+          continue;
+        }
+        // On a branch: high-ground advantage (snake above or level with bird) gives a reliable 220px strike cone;
+        // jumping upward from below a bird requires closer proximity (145px) so it doesn't jump and miss!
+        const hasHighGround = this.spr.y <= b.spr.y + 55;
+        const maxStrikeDist = hasHighGround ? 225 : 145;
+        if (d <= maxStrikeDist && d < bestDist) {
+          bestDist = d;
+          bestBird = b;
+        }
       }
+      return bestBird;
+    };
 
-      if (this.snakeTimer <= 0) {
-        // Ambush sprung! Uncloaks & springs!
-        this.snakeState = 'strike';
-        this.snakeTimer = 0.95;
+    // Helper: find which tree in the stage is closest to `trackedPrey`
+    const findBestTreeForPrey = (): number => {
+      if (!trackedPrey || trees.length <= 1) return this.snakeTreeIndex;
+      let bestT = this.snakeTreeIndex;
+      let bestD = Infinity;
+      for (let i = 0; i < trees.length; i++) {
+        const d = Math.abs(trees[i].trunkX - trackedPrey.spr.x);
+        if (d < bestD) {
+          bestD = d;
+          bestT = i;
+        }
+      }
+      return bestT;
+    };
+
+    switch (this.snakeState) {
+      case 'appear_treetop': {
+        // 1. Descends spirally from treetop canopy down onto the upper trunk to take the high branches immediately!
         this.spr.setAlpha(1.0);
-        this.scene.floatText(this.spr.x, this.spr.y - 35, '⚡ STRIKE! 🐍', '#ef4444', '#450a0a');
-        this.scene.cameras.main.shake(120, 0.004);
-      }
-    } else if (this.snakeState === 'strike') {
-      // 3. Lightning Jump Attack: Springs with lethal venom!
-      this.snakeTimer -= dt;
-      const tg = this.snakeTarget;
-      const targetX = tg && !tg.dead ? tg.spr.x : this.spr.x + this.dir * 140;
-      const targetY = tg && !tg.dead ? tg.spr.y : this.spr.y;
-      this.moveTo(targetX, targetY, 520, dt);
+        this.spr.y += 85 * dt;
+        const uTrTop = Phaser.Math.Clamp((622 - this.spr.y) / 420, 0.05, 0.85);
+        this.spr.x = tree.trunkX + Math.sin(uTrTop * Math.PI * 2.0 * 2.8 + this.snakeTreeIndex * 1.7) * 26;
+        this.snakeClimbPitch = Math.PI / 2;
+        this.snakeTimer -= dt;
 
-      if (tg && !tg.dead && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) < 55) {
-        // Lethal venom: devours / destroys bird!
-        this.scene.killBird(tg, 'eaten');
-        this.scene.burst(this.spr.x, this.spr.y, 0x16a34a, 16);
-        this.scene.burst(this.spr.x, this.spr.y, 0xef4444, 12);
-        this.scene.toast('The Tree Viper struck with lethal venom!');
-        this.scene.floatText(this.spr.x, this.spr.y - 35, '🐍 LETHAL VENOM! 💀', '#ef4444', '#450a0a');
-        this.snakeTarget = undefined;
-        this.snakeState = 'recover';
-        this.snakeTimer = 2.0;
-      } else if (this.snakeTimer <= 0) {
-        this.snakeTarget = undefined;
-        this.snakeState = 'recover';
-        this.snakeTimer = 1.8;
+        const topArrivalY = (tree.topY ?? 180) + 85;
+        if (this.spr.y >= topArrivalY || this.snakeTimer <= 0) {
+          this.snakeState = 'climb_trunk';
+          this.snakeClimbDir = 1;
+          this.snakeTimer = 0.1;
+        }
+        break;
       }
-    } else if (this.snakeState === 'recover') {
-      // 4. Slithers back along the bough to coil on a secure branch
-      this.spr.setAlpha(1.0);
-      this.moveTo(homeSpot.x, homeSpot.y, 110, dt);
-      this.snakeTimer -= dt;
-      if (this.snakeTimer <= 0) {
-        this.snakeState = 'stalk';
-        this.snakeTimer = 3.0;
+
+      case 'climb_trunk': {
+        // 2. High-ground trunk pathfinder: climbs directly to the root socket of the best high-ground branch!
+        this.spr.setAlpha(1.0);
+        this.snakeTimer -= dt;
+
+        const trunkPrey = findStrikeablePrey(false);
+        if (trunkPrey) {
+          this.snakeTarget = trunkPrey;
+          this.snakeAimOrigin = 'trunk';
+          this.snakeState = 'coil_aim';
+          this.snakeTimer = 0.52;
+          this.snakeRattleT = 0;
+          break;
+        }
+
+        const minY = (tree.topY ?? 180) + 80;
+        const maxY = 565;
+
+        const bestTreeIdx = findBestTreeForPrey();
+        const distToCurTreeX = trackedPrey ? Math.abs(trackedPrey.spr.x - tree.trunkX) : 0;
+        const distToBestTreeX = trackedPrey ? Math.abs(trackedPrey.spr.x - trees[bestTreeIdx].trunkX) : 0;
+
+        // Switch to the other tree if the tracked bird is significantly closer to that tree
+        if (bestTreeIdx !== this.snakeTreeIndex && distToCurTreeX > distToBestTreeX + 140 && distToCurTreeX > 310) {
+          this.snakeClimbDir = 1;
+          if (this.spr.y >= maxY - 8) {
+            this.snakeState = 'switch_tree';
+            this.snakeTimer = 5.0;
+            break;
+          }
+        } else {
+          const { rootBranchIdx } = findBestBranchPath();
+          if (rootBranchIdx >= 0) {
+            const targetSocketY = tree.branches[rootBranchIdx].from[1];
+            const dSocket = Math.abs(targetSocketY - this.spr.y);
+            if (dSocket <= 20) {
+              this.snakeBranchIndex = rootBranchIdx;
+              this.snakeBranchU = 0.05;
+              this.snakeBranchDir = 1;
+              (this as any).snakeRetreatingBranch = -1;
+              this.snakeState = 'slither_branch';
+              this.snakeTimer = 4.0;
+              break;
+            }
+            this.snakeClimbDir = targetSocketY >= this.spr.y ? 1 : -1;
+          } else {
+            this.snakeClimbDir = -1; // climb upward for height advantage
+          }
+        }
+
+        this.spr.y = Phaser.Math.Clamp(this.spr.y + this.snakeClimbDir * 125 * dt, minY, maxY);
+        const uTr = Phaser.Math.Clamp((622 - this.spr.y) / 420, 0.05, 0.85);
+        this.spr.x = tree.trunkX + Math.sin(uTr * Math.PI * 2.0 * 2.8 + this.snakeTreeIndex * 1.7) * 26;
+        this.snakeClimbPitch = this.snakeClimbDir > 0 ? Math.PI / 2 : -Math.PI / 2;
+        break;
+      }
+
+      case 'slither_branch': {
+        // 3. Climbs out along branches & child sub-branches to gain high ground and air-strike prey!
+        this.spr.setAlpha(1.0);
+        this.snakeTimer -= dt;
+        const br = tree.branches[this.snakeBranchIndex];
+        if (!br) {
+          this.snakeState = 'climb_trunk';
+          break;
+        }
+
+        // Wait until the viper has climbed out onto the branch (u >= 0.42) OR prey is right on this branch (<= 85px) before coiling to strike!
+        const strikePrey = findStrikeablePrey(true);
+        if (
+          strikePrey &&
+          (this.snakeBranchU >= 0.42 ||
+            Phaser.Math.Distance.Between(this.spr.x, this.spr.y, strikePrey.spr.x, strikePrey.spr.y) <= 85)
+        ) {
+          this.snakeTarget = strikePrey;
+          this.snakeAimOrigin = 'branch';
+          this.snakeState = 'coil_aim';
+          this.snakeTimer = 0.32;
+          this.snakeRattleT = 0;
+          (this as any).snakeRetreatingBranch = -1;
+          break;
+        }
+
+        const { goalBranchIdx, rootBranchIdx } = findBestBranchPath();
+        const isRetreatingThisBranch = (this as any).snakeRetreatingBranch === this.snakeBranchIndex;
+
+        // If the goal is a child sub-branch attached to this branch, hop onto the child sub-branch at its fork!
+        if (
+          goalBranchIdx >= 0 &&
+          goalBranchIdx !== this.snakeBranchIndex &&
+          tree.branches[goalBranchIdx]?.parentBranchIndex === this.snakeBranchIndex
+        ) {
+          const childBr = tree.branches[goalBranchIdx];
+          const forkU = childBr.tSocket ?? 0.6;
+          if (Math.abs(this.snakeBranchU - forkU) <= 0.11) {
+            this.snakeBranchIndex = goalBranchIdx;
+            this.snakeBranchU = 0.05;
+            this.snakeBranchDir = 1;
+            (this as any).snakeRetreatingBranch = -1;
+            break;
+          }
+          this.snakeBranchDir = forkU >= this.snakeBranchU ? 1 : -1;
+        } else if (isRetreatingThisBranch) {
+          // Locked retreat after checking the outer edge of this branch -> never flip back to +1 mid-branch!
+          this.snakeBranchDir = -1;
+        } else if (
+          rootBranchIdx >= 0 &&
+          rootBranchIdx !== this.snakeBranchIndex &&
+          br.parentBranchIndex !== rootBranchIdx
+        ) {
+          // A different root branch has much better high ground -> retreat back to the trunk
+          const curGoalScore = trackedPrey
+            ? Math.abs(br.x - trackedPrey.spr.x) + (br.y <= trackedPrey.spr.y + 35 ? -60 : (br.y - trackedPrey.spr.y) * 1.95)
+            : 0;
+          const bestBr = tree.branches[goalBranchIdx];
+          const bestGoalScore =
+            trackedPrey && bestBr
+              ? Math.abs(bestBr.x - trackedPrey.spr.x) + (bestBr.y <= trackedPrey.spr.y + 35 ? -60 : (bestBr.y - trackedPrey.spr.y) * 1.95)
+              : 0;
+          if (bestGoalScore + 95 < curGoalScore) {
+            (this as any).snakeRetreatingBranch = this.snakeBranchIndex;
+            this.snakeBranchDir = -1;
+          } else {
+            this.snakeBranchDir = 1;
+          }
+        } else {
+          // Advance out to the tip of this high-ground branch!
+          this.snakeBranchDir = 1;
+        }
+
+        const len = Math.hypot(br.x - br.from[0], (br.y + 4) - br.from[1]) || 120;
+        this.snakeBranchU += (125 / len) * dt * this.snakeBranchDir;
+        this.snakeBranchU = Phaser.Math.Clamp(this.snakeBranchU, 0, 1);
+
+        const pt = evaluateBranchPoint(br, this.snakeBranchU, tree.branches);
+        this.spr.x = pt.x;
+        this.spr.y = pt.y - 4;
+        this.snakeClimbPitch = pt.angle;
+        this.dir = Math.cos(pt.angle) * this.snakeBranchDir >= 0 ? 1 : -1;
+
+        if (this.snakeBranchU >= 0.86 && this.snakeBranchDir > 0) {
+          // Reached the outer vantage point of the branch -> hold high ground briefly in `hide` ready to pounce!
+          this.snakeState = 'hide';
+          this.snakeTimer = 1.05;
+          this.snakeRattleT = 0;
+          this.spr.setAlpha(0.85);
+        } else if (this.snakeBranchU <= 0.04 && this.snakeBranchDir < 0) {
+          (this as any).snakeRetreatingBranch = -1;
+          // If on a child sub-branch, step back onto parent branch; if on a root branch, step back onto trunk
+          if (br.parentBranchIndex !== undefined) {
+            const parentIdx = br.parentBranchIndex;
+            this.snakeBranchIndex = parentIdx;
+            this.snakeBranchU = br.tSocket ?? 0.6;
+            this.snakeBranchDir = -1;
+            (this as any).snakeRetreatingBranch = parentIdx;
+          } else {
+            this.snakeState = 'climb_trunk';
+            this.snakeTimer = 0.1;
+          }
+        }
+        break;
+      }
+
+      case 'hide': {
+        // 4. High-ground branch-tip ambush: coils on the branch vantage point and air-strikes any bird in range!
+        this.snakeTimer -= dt;
+        this.snakeRattleT -= dt;
+        const br = tree.branches[this.snakeBranchIndex];
+        if (br) {
+          const pt = evaluateBranchPoint(br, Math.max(0.84, this.snakeBranchU), tree.branches);
+          this.spr.x = pt.x;
+          this.spr.y = pt.y - 4;
+          this.snakeClimbPitch = pt.angle;
+        }
+
+        this.flip.rotation = 0;
+        if (this.snakeRattleT <= 0) {
+          this.snakeRattleT = 0.55;
+          this.scene.burst(this.spr.x + Phaser.Math.Between(-12, 12), this.spr.y + Phaser.Math.Between(-8, 8), 0x22c55e, 3);
+        }
+
+        const strikePrey = findStrikeablePrey(true);
+        if (strikePrey) {
+          this.snakeTarget = strikePrey;
+          this.snakeAimOrigin = 'branch';
+          this.snakeState = 'coil_aim';
+          this.snakeTimer = 0.30;
+          this.spr.setAlpha(1.0);
+          break;
+        }
+
+        if (this.snakeTimer <= 0) {
+          // No bird came into strike range at this branch tip -> retreat smoothly off this branch edge and pick another branch/tree!
+          (this as any).snakeAvoidBranchIdx = this.snakeBranchIndex;
+          (this as any).snakeAvoidBranchTimer = 4.5;
+          (this as any).snakeRetreatingBranch = this.snakeBranchIndex;
+          this.snakeBranchDir = -1;
+          this.snakeBranchU = Math.min(this.snakeBranchU, 0.82);
+          this.snakeState = 'slither_branch';
+          this.snakeTimer = 3.0;
+          this.spr.setAlpha(1.0);
+        }
+        break;
+      }
+
+      case 'coil_aim': {
+        // Coiled telegraph on branch/trunk/ground solving a true ballistic trajectory (rewarding high ground!)
+        this.spr.setAlpha(1.0);
+        this.snakeTimer -= dt;
+        const fromBr = this.snakeAimOrigin === 'branch';
+        const tg = findStrikeablePrey(fromBr) ?? trackedPrey;
+        this.snakeTarget = tg;
+        if (tg) {
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          this.flip.rotation = Math.sin(t * 0.045) * 0.14;
+        }
+        if (this.snakeTimer <= 0) {
+          this.flip.rotation = 0;
+          const maxStrikeCheck = this.snakeAimOrigin === 'ground' ? 145 : fromBr ? 285 : 105;
+          if (tg && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) <= maxStrikeCheck) {
+            // Compute the bird's real flight velocity vector from (tg.tx - tg.spr.x, tg.ty - tg.spr.y)
+            let bVx = 0;
+            let bVy = 0;
+            if (tg.state !== 'rest') {
+              const bDx = tg.tx - tg.spr.x;
+              const bDy = tg.ty - tg.spr.y;
+              const bDist = Math.hypot(bDx, bDy);
+              if (bDist > 6) {
+                const bSpd = (tg.state as string) === 'flee' ? 185 : 140;
+                bVx = (bDx / bDist) * bSpd;
+                bVy = (bDy / bDist) * bSpd;
+              }
+            }
+            const rawDist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y);
+            const estFlightT = Phaser.Math.Clamp(rawDist / 380, 0.18, 0.55);
+            const leadX = tg.spr.x + bVx * estFlightT * 0.78;
+            const leadY = tg.spr.y + bVy * estFlightT * 0.78;
+            const dx = leadX - this.spr.x;
+            const dy = leadY - this.spr.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            // Exact gravity-compensated ballistic arc (gravity = 380 px/s^2):
+            // Lunging from high ground (dy >= -25) is fast and deadly accurate!
+            const flightT = Phaser.Math.Clamp(dist / (dy >= -25 ? 390 : 335), 0.20, 0.62);
+            let vx = dx / flightT;
+            let vy = (dy - 0.5 * 380 * flightT * flightT) / flightT;
+            const maxSpd = dy >= -25 ? 415 : 355;
+            const spd = Math.hypot(vx, vy);
+            if (spd > maxSpd) {
+              vx = (vx / spd) * maxSpd;
+              vy = (vy / spd) * maxSpd;
+            }
+            this.snakeStrikeVx = vx;
+            this.snakeStrikeVy = vy;
+            this.snakeState = 'strike';
+            this.snakeTimer = 0.70;
+            const label = this.snakeAimOrigin === 'branch' ? '⚡ HIGH-GROUND STRIKE! 🐍' : '⚡ AERIAL STRIKE! 🐍';
+            this.scene.floatText(this.spr.x, this.spr.y - 35, label, '#ef4444', '#450a0a');
+            this.scene.cameras.main.shake(110, 0.0025);
+          } else {
+            this.snakeState = this.snakeAimOrigin === 'branch' ? 'slither_branch' : 'climb_trunk';
+            this.snakeTimer = 0.4;
+          }
+        }
+        break;
+      }
+
+      case 'strike': {
+        // 5. Ballistic mid-air lunge with active predatory guidance during the initial pounce
+        this.spr.setAlpha(1.0);
+        this.snakeTimer -= dt;
+        // During the first 0.42s of the lunge, actively steer the viper's head toward the target bird so moving birds can't easily sidestep a close branch strike
+        if (
+          this.snakeTarget &&
+          !this.snakeTarget.dead &&
+          !(this.snakeTarget as any).hidden &&
+          this.snakeTimer > 0.26
+        ) {
+          const toX = this.snakeTarget.spr.x - this.spr.x;
+          const toY = this.snakeTarget.spr.y - this.spr.y;
+          const toDist = Math.hypot(toX, toY);
+          if (toDist > 8 && toDist < 220) {
+            const curSpd = Math.max(310, Math.hypot(this.snakeStrikeVx, this.snakeStrikeVy));
+            const desVx = (toX / toDist) * curSpd;
+            const desVy = (toY / toDist) * curSpd;
+            const steer = Math.min(1, dt * 6.5);
+            this.snakeStrikeVx += (desVx - this.snakeStrikeVx) * steer;
+            this.snakeStrikeVy += (desVy - this.snakeStrikeVy) * steer;
+          }
+        }
+        this.snakeStrikeVy += 380 * dt;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.snakeStrikeVx * dt, 45, W - 45);
+        this.spr.y = Math.min(592, this.spr.y + this.snakeStrikeVy * dt);
+        this.dir = this.snakeStrikeVx >= 0 ? 1 : -1;
+        this.snakeClimbPitch = Math.atan2(this.snakeStrikeVy, Math.abs(this.snakeStrikeVx));
+
+        // Check collision with target or any unhidden bird in flight path
+        const hitBird =
+          (this.snakeTarget && !this.snakeTarget.dead && !(this.snakeTarget as any).hidden &&
+            Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.snakeTarget.spr.x, this.snakeTarget.spr.y) < 48
+            ? this.snakeTarget
+            : undefined) ??
+          this.scene.birds.find(
+            (b) => !b.dead && !(b as any).hidden && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 44
+          );
+
+        if (hitBird) {
+          this.scene.killBird(hitBird, 'eaten');
+          this.scene.burst(this.spr.x, this.spr.y, 0x16a34a, 16);
+          this.scene.burst(this.spr.x, this.spr.y, 0xef4444, 12);
+          this.scene.toast('The Tree Viper struck mid-air!');
+          this.scene.floatText(this.spr.x, this.spr.y - 35, '🐍 MID-AIR STRIKE! 💀', '#ef4444', '#450a0a');
+          this.snakeTarget = undefined;
+          this.snakeState = 'recover';
+          this.snakeTimer = 1.6;
+        } else if (this.snakeTimer <= 0 || this.spr.y >= 592) {
+          this.snakeTarget = undefined;
+          this.snakeState = 'recover';
+          this.snakeTimer = 1.2;
+        }
+        break;
+      }
+
+      case 'recover': {
+        // 6. Ballistic drop after an aerial strike (catching onto branches or trunks on the way down)
+        this.spr.setAlpha(1.0);
+        let bestTreeIdx = this.snakeTreeIndex;
+        let bestDist = Infinity;
+        for (let i = 0; i < trees.length; i++) {
+          const d = Math.abs(trees[i].trunkX - this.spr.x);
+          if (d < bestDist) {
+            bestDist = d;
+            bestTreeIdx = i;
+          }
+        }
+        this.snakeTreeIndex = bestTreeIdx;
+        const destTree = trees[bestTreeIdx] ?? tree;
+
+        if (this.spr.y < 590) {
+          this.snakeStrikeVy += 720 * dt;
+          this.snakeStrikeVx *= Math.max(0, 1 - 1.4 * dt);
+          this.spr.x = Phaser.Math.Clamp(this.spr.x + this.snakeStrikeVx * dt, 45, W - 45);
+          this.spr.y = Math.min(592, this.spr.y + this.snakeStrikeVy * dt);
+          this.dir = this.snakeStrikeVx >= 0 ? 1 : -1;
+          this.snakeClimbPitch = Math.atan2(this.snakeStrikeVy, Math.max(40, Math.abs(this.snakeStrikeVx)));
+          // If falling past a branch on destTree, coil-catch onto that branch!
+          if (this.snakeStrikeVy > 0) {
+            let caughtBranch = false;
+            for (let bIdx = 0; bIdx < destTree.branches.length; bIdx++) {
+              const candBr = destTree.branches[bIdx];
+              for (const uProbe of [0.3, 0.55, 0.8]) {
+                const pt = evaluateBranchPoint(candBr, uProbe, destTree.branches);
+                if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, pt.x, pt.y) < 34) {
+                  this.snakeBranchIndex = bIdx;
+                  this.snakeBranchU = uProbe;
+                  this.snakeBranchDir = 1;
+                  this.snakeState = 'slither_branch';
+                  this.snakeTimer = 3.0;
+                  caughtBranch = true;
+                  break;
+                }
+              }
+              if (caughtBranch) break;
+            }
+            if (caughtBranch) break;
+          }
+          // If falling right alongside a trunk, coil-catch onto it smoothly
+          if (Math.abs(destTree.trunkX - this.spr.x) < 28 && this.spr.y > 220 && this.spr.y < 520) {
+            this.snakeState = 'climb_trunk';
+            this.snakeClimbDir = 1;
+            this.snakeTimer = 2.5;
+          }
+        } else {
+          this.spr.y = 592;
+          this.snakeStrikeVx = 0;
+          this.snakeStrikeVy = 0;
+          this.snakeState = 'switch_tree';
+          this.snakeTimer = 4.0;
+        }
+        break;
+      }
+
+      case 'switch_tree': {
+        // 7. Sinuous slither across the forest floor undergrowth directly toward the tree closest to the player's animal!
+        this.spr.setAlpha(1.0);
+        this.snakeTimer -= dt;
+        const targetTreeIdx = trackedPrey ? findBestTreeForPrey() : (this.snakeTreeIndex + 1) % trees.length;
+        const destTree = trees[targetTreeIdx] ?? tree;
+        const dx = destTree.trunkX - this.spr.x;
+        const dir = dx >= 0 ? 1 : -1;
+        this.dir = dir;
+        const slitherSpeed = 130 + 26 * Math.sin(t * 0.008);
+        this.spr.x += dir * slitherSpeed * dt;
+        // Smoothly settle onto ground level without snapping
+        if (Math.abs(this.spr.y - 592) > 2) {
+          this.spr.y += Math.sign(592 - this.spr.y) * Math.min(Math.abs(592 - this.spr.y), 140 * dt);
+        } else {
+          this.spr.y = 592;
+        }
+        this.snakeClimbPitch = 0;
+
+        // Attack low-flying birds right from the ground (short range)
+        const groundPrey = this.scene.pickPredatorTarget(this, 130);
+        if (groundPrey) {
+          this.snakeTarget = groundPrey;
+          this.snakeAimOrigin = 'ground';
+          this.snakeState = 'coil_aim';
+          this.snakeTimer = 0.62;
+          this.snakeRattleT = 0;
+          break;
+        }
+
+        if (Math.abs(this.spr.x - destTree.trunkX) <= 16) {
+          this.snakeTreeIndex = targetTreeIdx;
+          this.snakeState = 'climb_trunk';
+          this.snakeClimbDir = -1; // ascend upward into target tree toward prey
+          this.snakeTimer = 0.2;
+        }
+        break;
       }
     }
   }
@@ -1992,7 +4288,7 @@ export class Predator {
       }
       return;
     }
-    const tg = this.scene.nearestBird(this.spr.x, this.spr.y);
+    const tg = this.scene.pickPredatorTarget(this);
     if (tg && tg.stage === 0) {
       this.moveTo(tg.spr.x, 590, 85, dt);
       if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) < 40) {
@@ -2006,18 +4302,422 @@ export class Predator {
   }
 
   private updateSpider(dt: number, t: number) {
-    this.spiderT += dt;
-    // Creeping bobbing on silk thread
-    this.spr.y = 220 + Math.sin(t * 0.0025) * 150;
-    this.spr.x += Math.sin(t * 0.0018) * 60 * dt;
-    this.spr.rotation = Math.sin(t * 0.005) * 0.12;
+    const trees = this.scene.currentLayout?.trees;
+    if (!trees || trees.length === 0) return;
+    const tree = trees[this.spiderTreeIndex] ?? trees[0];
 
-    if (this.spiderT > 8) {
-      this.spiderT = 0;
-      this.scene.spawnSpiderWeb(this.spr.x, this.spr.y);
+    // Priority 0: Opportunistic melee bite if any live bird is right next to the spider!
+    if (this.spiderState !== 'appear_silk') {
+      const closePrey = this.scene.birds.find(
+        (b) => !b.dead && !(b as any).hidden && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 64
+      );
+      if (closePrey) {
+        this.scene.killBird(closePrey, 'eaten');
+        this.scene.burst(this.spr.x, this.spr.y, 0xa855f7, 12);
+        this.scene.toast('The giant spider snatched a bird right off the tree!');
+        if (this.target === closePrey) this.target = undefined;
+        if (this.spiderState !== 'web_swing') {
+          this.pause = 0.7;
+          return;
+        }
+      }
     }
-    const b = this.scene.nearestBird(this.spr.x, this.spr.y);
-    if (b && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 50) {
+
+    // Priority 1: Check for tangled bird (don't interrupt an active silk swing mid-air)
+    const tangledBird = this.scene.birds.find(
+      (b) => !b.dead && !b.hidden && b.state === 'tangled'
+    );
+    if (
+      tangledBird &&
+      this.spiderState !== 'hunt_tangled' &&
+      this.spiderState !== 'rappel_silk' &&
+      this.spiderState !== 'ground_scuttle' &&
+      this.spiderState !== 'web_swing'
+    ) {
+      this.target = tangledBird;
+      if (this.spr.y >= 580) {
+        this.spiderState = 'ground_scuttle';
+      } else {
+        this.spiderState = 'hunt_tangled';
+      }
+    }
+
+    switch (this.spiderState) {
+      case 'appear_silk': {
+        // Descends on a glistening vertical silk thread from tree canopy!
+        this.spr.x = tree.trunkX;
+        this.spr.y += 145 * dt;
+        this.spiderThreadAnchor = { x: tree.trunkX, y: -40 };
+        this.spiderClimbPitch = Math.PI / 2;
+        this.spiderTimer -= dt;
+
+        const targetY = (tree.topY ?? 180) + 48;
+        if (this.spr.y >= targetY || this.spiderTimer <= 0) {
+          this.spr.y = Math.max(this.spr.y, targetY);
+          this.spiderThreadAnchor = undefined;
+          this.spiderState = 'climb_trunk';
+          this.spiderClimbPitch = Math.PI / 2;
+          this.spiderTimer = 0.65;
+        }
+        break;
+      }
+
+      case 'climb_trunk': {
+        // Freely orbit around the 3D trunk (front, sides, and behind the tree!)
+        this.spiderSurfaceAngle += this.spiderSurfaceAngularVel * dt;
+        if (Math.random() < 0.008) this.spiderSurfaceAngularVel *= -1;
+
+        // Smoothly align X to trunk without snapping
+        const targetTrunkX = tree.trunkX + Math.sin(t * 0.004) * 5;
+        const dxTrunk = targetTrunkX - this.spr.x;
+        if (Math.abs(dxTrunk) > 2) {
+          this.spr.x += Math.sign(dxTrunk) * Math.min(Math.abs(dxTrunk), 120 * dt);
+        } else {
+          this.spr.x = targetTrunkX;
+        }
+
+        // If heading to a specific branch socket, climb smoothly toward its Y
+        if (this.spiderTargetBranchIdx !== undefined) {
+          const targetBr = tree.branches[this.spiderTargetBranchIdx];
+          if (!targetBr) {
+            this.spiderTargetBranchIdx = undefined;
+          } else {
+            const targetY = targetBr.from[1];
+            const dyBr = targetY - this.spr.y;
+            const climbDir = dyBr >= 0 ? 1 : -1;
+            this.spiderClimbPitch = climbDir * (Math.PI / 2);
+            this.dir = climbDir;
+            if (Math.abs(dyBr) <= 8) {
+              this.spr.y = targetY;
+              this.spiderBranchIndex = this.spiderTargetBranchIdx;
+              this.spiderTargetBranchIdx = undefined;
+              this.spiderBranchU = 0;
+              this.spiderBranchDir = 1;
+              this.spiderState = 'crawl_branch';
+              this.spiderTimer = 3.5;
+              break;
+            } else {
+              this.spr.y += climbDir * 125 * dt;
+              break;
+            }
+          }
+        }
+
+        // Opportunistic web shot or rappel ambush directly from the trunk!
+        this.spiderShootTimer += dt;
+        const trunkPrey = this.scene.pickPredatorTarget(this, 420);
+        if (trunkPrey) {
+          if (trunkPrey.spr.y >= 475 && Math.abs(trunkPrey.spr.x - this.spr.x) < 160) {
+            this.target = trunkPrey;
+            this.spiderThreadAnchor = { x: this.spr.x, y: this.spr.y };
+            this.spiderState = 'rappel_silk';
+            this.spiderTimer = 4.0;
+            break;
+          }
+          if (this.spiderShootTimer > 2.0 && trunkPrey.state !== 'tangled') {
+            this.spiderShootTimer = 0;
+            this.spiderTargetBird = trunkPrey;
+            this.scene.shootSilkProjectile(this.spr.x, this.spr.y, trunkPrey);
+          }
+        }
+
+        this.spiderTimer -= dt;
+        const climbDir = this.spiderClimbPitch > 0 ? 1 : -1;
+        this.spr.y += climbDir * 115 * dt;
+        this.spiderClimbPitch = climbDir * (Math.PI / 2);
+        this.dir = climbDir;
+
+        const minY = (tree.topY ?? 180) + 20;
+        const maxY = 510;
+        if (this.spr.y <= minY) this.spiderClimbPitch = Math.PI / 2;
+        if (this.spr.y >= maxY) this.spiderClimbPitch = -Math.PI / 2;
+
+        if (this.spiderTimer <= 0) {
+          const prey = this.scene.pickPredatorTarget(this);
+          const preyTreeIdx = prey && trees.length > 1
+            ? trees.reduce((best, cur, idx) =>
+                Math.abs(cur.trunkX - prey.spr.x) < Math.abs(trees[best].trunkX - prey.spr.x) ? idx : best, 0)
+            : this.spiderTreeIndex;
+
+          // Swing to prey's tree ONLY when prey is actually on another tree (or exploring with no prey)
+          if (
+            trees.length > 1 &&
+            this.spr.y > 190 &&
+            this.spr.y < 460 &&
+            (prey ? preyTreeIdx !== this.spiderTreeIndex : Math.random() < 0.35)
+          ) {
+            const nextIdx = prey && preyTreeIdx !== this.spiderTreeIndex ? preyTreeIdx : (this.spiderTreeIndex + 1) % trees.length;
+            const otherTree = trees[nextIdx];
+            // Anchor silk to the destination tree's upper inward branch or canopy (never empty sky!)
+            const inwardDir = Math.sign(tree.trunkX - otherTree.trunkX);
+            const upperInwardBranch = otherTree.branches
+              .filter((b) => Math.sign(b.x - otherTree.trunkX) === inwardDir)
+              .sort((a, b) => a.y - b.y)[0];
+            const anchorX = upperInwardBranch ? upperInwardBranch.x : (otherTree.canopyX ?? otherTree.trunkX);
+            const anchorY = upperInwardBranch ? upperInwardBranch.y : ((otherTree.topY ?? 180) + 22);
+            const anchorZ = upperInwardBranch ? -0.45 + (upperInwardBranch.depth ?? 0) : -1.45;
+            this.spiderThreadAnchor = { x: anchorX, y: anchorY, z: anchorZ };
+            const startAngle = Math.atan2(this.spr.x - anchorX, this.spr.y - anchorY);
+            const targetX = otherTree.trunkX;
+            const targetY = prey ? Phaser.Math.Clamp(prey.spr.y, Math.max(anchorY + 70, 230), 460) : Math.max(anchorY + 110, 320);
+            const destAngle = Math.atan2(targetX - anchorX, targetY - anchorY);
+            const startRadius = Math.hypot(this.spr.x - anchorX, this.spr.y - anchorY);
+            const destRadius = Math.hypot(targetX - anchorX, targetY - anchorY);
+
+            this.spiderSwingAngle = startAngle;
+            this.spiderSwingTargetAngle = destAngle;
+            this.spiderSwingRadius = startRadius;
+            this.spiderSwingDestRadius = destRadius;
+            this.spiderSwingProgress = 0;
+            this.spiderSwingDuration = 1.6;
+            this.spiderDestTreeIndex = nextIdx;
+            this.spiderState = 'web_swing';
+            this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 4);
+          } else {
+            // Pick a root branch on this tree (preferring one closest to prey's height!)
+            const rootBranches = tree.branches
+              .map((b, idx) => ({ b, idx }))
+              .filter(({ b }) => b.parentBranchIndex === undefined);
+            if (rootBranches.length > 0) {
+              if (prey) {
+                rootBranches.sort((a, b) => {
+                  const da = Math.hypot(((a.b.from[0] + a.b.x) * 0.5) - prey.spr.x, ((a.b.from[1] + a.b.y) * 0.5) - prey.spr.y);
+                  const db = Math.hypot(((b.b.from[0] + b.b.x) * 0.5) - prey.spr.x, ((b.b.from[1] + b.b.y) * 0.5) - prey.spr.y);
+                  return da - db;
+                });
+                this.spiderTargetBranchIdx = rootBranches[0].idx;
+              } else {
+                this.spiderTargetBranchIdx = rootBranches[Math.floor(Math.random() * rootBranches.length)].idx;
+              }
+            } else {
+              this.spiderClimbPitch *= -1;
+              this.spiderTimer = 1.2;
+            }
+          }
+        }
+        break;
+      }
+
+      case 'crawl_branch': {
+        // Scuttles along curved branch using quadratic Bezier!
+        this.spiderTimer -= dt;
+        const br = tree.branches[this.spiderBranchIndex];
+        if (!br) {
+          this.spiderState = 'climb_trunk';
+          break;
+        }
+        const len = Math.hypot(br.x - br.from[0], (br.y + 4) - br.from[1]) || 120;
+        this.spiderBranchU += (115 / len) * dt * this.spiderBranchDir;
+        this.spiderBranchU = Phaser.Math.Clamp(this.spiderBranchU, 0, 1);
+
+        const pt = evaluateBranchPoint(br, this.spiderBranchU, tree.branches);
+        this.spr.x = pt.x;
+        this.spr.y = pt.y - 6;
+        this.spiderClimbPitch = pt.angle;
+        this.dir = Math.cos(pt.angle) * this.spiderBranchDir >= 0 ? 1 : -1;
+        // Creeping around the 3D branch surface (top, front, underside-edge)
+        this.spiderSurfaceAngle = Math.sin(t * 0.0022 + this.phase) * 1.15;
+
+        // Periodically spin web on branch
+        this.spiderT += dt;
+        if (this.spiderT > 9.0) {
+          this.spiderT = 0;
+          this.scene.spawnSpiderWeb(this.spr.x, this.spr.y);
+        }
+
+        // Web shooting or rappel ambush against nearby birds
+        this.spiderShootTimer += dt;
+        const branchPrey = this.scene.pickPredatorTarget(this, 420);
+        if (branchPrey && branchPrey.spr.y >= 475 && Math.abs(branchPrey.spr.x - this.spr.x) < 140) {
+          this.target = branchPrey;
+          this.spiderThreadAnchor = { x: this.spr.x, y: this.spr.y };
+          this.spiderState = 'rappel_silk';
+          this.spiderTimer = 4.0;
+          break;
+        }
+        if (this.spiderShootTimer > 2.0) {
+          const birdTarget = branchPrey ?? this.scene.pickPredatorTarget(this, 420);
+          if (birdTarget && birdTarget.state !== 'tangled') {
+            this.spiderShootTimer = 0;
+            this.spiderState = 'shoot_web';
+            this.spiderTimer = 0.55;
+            this.spiderTargetBird = birdTarget;
+            this.spiderRearUp = 1.0;
+            this.dir = birdTarget.spr.x >= this.spr.x ? 1 : -1;
+            return;
+          }
+        }
+
+        if (this.spiderBranchU >= 0.98) {
+          this.spiderBranchDir = -1;
+        } else if (this.spiderBranchU <= 0.02 && this.spiderBranchDir < 0) {
+          this.spiderState = 'climb_trunk';
+          this.spiderTimer = 2.5;
+        }
+        break;
+      }
+
+      case 'web_swing': {
+        // Continuous smooth catenary swing between trees - anchored to tree and NEVER dips below y=520!
+        this.spiderSwingProgress += dt / this.spiderSwingDuration;
+        const s = Math.min(1.0, this.spiderSwingProgress);
+        const ease = s * s * (3 - 2 * s);
+        const anchor = this.spiderThreadAnchor ?? { x: this.spr.x, y: 180 };
+        const startX = anchor.x + Math.sin(this.spiderSwingAngle) * this.spiderSwingRadius;
+        const startY = anchor.y + Math.cos(this.spiderSwingAngle) * this.spiderSwingRadius;
+        const destX = anchor.x + Math.sin(this.spiderSwingTargetAngle) * this.spiderSwingDestRadius;
+        const destY = anchor.y + Math.cos(this.spiderSwingTargetAngle) * this.spiderSwingDestRadius;
+        const maxSag = Math.min(125, Math.max(20, 520 - Math.max(startY, destY)));
+
+        this.spr.x = Phaser.Math.Linear(startX, destX, ease);
+        this.spr.y = Phaser.Math.Linear(startY, destY, ease) + Math.sin(ease * Math.PI) * maxSag;
+        this.spiderClimbPitch = Math.cos(ease * Math.PI) * 0.65;
+        this.dir = destX >= startX ? 1 : -1;
+
+        if (Math.random() < 0.25) {
+          this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 1);
+        }
+
+        if (s >= 1.0) {
+          // Arrived cleanly at destination!
+          this.spiderTreeIndex = this.spiderDestTreeIndex;
+          this.spiderThreadAnchor = undefined;
+          if (this.target && !this.target.dead && this.target.state === 'tangled') {
+            if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.target.spr.x, this.target.spr.y) < 75) {
+              this.scene.killBird(this.target, 'eaten');
+              this.scene.toast('The giant spider snatched the trapped bird mid-air!');
+              this.scene.burst(this.spr.x, this.spr.y, 0xa855f7, 12);
+              this.target = undefined;
+              this.pause = 0.7;
+            } else if (this.target.spr.y >= 565) {
+              this.spiderThreadAnchor = { x: this.spr.x, y: this.spr.y };
+              this.spiderState = 'rappel_silk';
+              this.spiderTimer = 4.0;
+              break;
+            }
+          }
+          this.spiderState = 'climb_trunk';
+          this.spiderClimbPitch = -Math.PI / 2;
+          this.spiderTimer = 2.5;
+          this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 4);
+        }
+        break;
+      }
+
+      case 'shoot_web': {
+        this.spiderTimer -= dt;
+        this.spiderRearUp = Math.min(1.0, this.spiderRearUp + dt * 4);
+        if (this.spiderTimer <= 0.25 && this.spiderTargetBird && !this.spiderTargetBird.dead) {
+          this.scene.shootSilkProjectile(this.spr.x, this.spr.y, this.spiderTargetBird);
+          this.spiderTargetBird = undefined;
+        }
+        if (this.spiderTimer <= 0) {
+          this.spiderRearUp = 0;
+          this.spiderState = 'crawl_branch';
+          this.spiderTimer = 2.5;
+        }
+        break;
+      }
+
+      case 'hunt_tangled': {
+        // Spider is on a tree and wants to reach a tangled bird:
+        // Rappel straight down on a vertical silk line from current tree position to the ground,
+        // then scuttle along the ground! (NEVER walk horizontally on air!)
+        if (!this.target || this.target.dead || this.target.state !== 'tangled') {
+          this.spiderState = 'climb_trunk';
+          this.spiderTimer = 2.0;
+          this.target = undefined;
+          break;
+        }
+
+        const tg = this.target;
+        if (tg.spr.y >= 565) {
+          // Bird is on the ground: anchor silk right here and rappel vertically down to ground!
+          this.spiderThreadAnchor = { x: this.spr.x, y: this.spr.y };
+          this.spiderState = 'rappel_silk';
+          this.spiderTimer = 4.0;
+        } else {
+          // Tangled bird is still airborne/falling: anchor silk to nearest tree's canopy/branch and swing toward it!
+          const anchorTree = trees.reduce((best, cur) =>
+            Math.abs(cur.trunkX - tg.spr.x) < Math.abs(best.trunkX - tg.spr.x) ? cur : best, trees[0]);
+          const anchorX = anchorTree.canopyX ?? anchorTree.trunkX;
+          const anchorY = (anchorTree.topY ?? 180) + 22;
+          this.spiderThreadAnchor = { x: anchorX, y: anchorY, z: -1.45 };
+          this.spiderSwingAngle = Math.atan2(this.spr.x - anchorX, this.spr.y - anchorY);
+          this.spiderSwingTargetAngle = Math.atan2(tg.spr.x - anchorX, tg.spr.y - anchorY);
+          this.spiderSwingRadius = Math.hypot(this.spr.x - anchorX, this.spr.y - anchorY);
+          this.spiderSwingDestRadius = Math.hypot(tg.spr.x - anchorX, tg.spr.y - anchorY);
+          this.spiderSwingProgress = 0;
+          this.spiderSwingDuration = 1.0;
+          this.spiderDestTreeIndex = trees.reduce((best, cur, idx) =>
+            Math.abs(cur.trunkX - tg.spr.x) < Math.abs(trees[best].trunkX - tg.spr.x) ? idx : best, 0);
+          this.spiderState = 'web_swing';
+        }
+        break;
+      }
+
+      case 'rappel_silk': {
+        // Rappels vertically down on a glistening silk thread to the forest floor (y = 592)
+        if (!this.spiderThreadAnchor) {
+          this.spiderThreadAnchor = { x: this.spr.x, y: Math.min(this.spr.y, 300) };
+        }
+        this.spr.y += 200 * dt;
+        this.spiderClimbPitch = Math.PI / 2;
+        if (Math.random() < 0.2) {
+          this.scene.burst(this.spr.x, this.spr.y, 0xffffff, 1);
+        }
+
+        if (this.spr.y >= 592) {
+          this.spr.y = 592;
+          this.spiderThreadAnchor = undefined;
+          this.spiderClimbPitch = 0;
+          this.spiderState = 'ground_scuttle';
+        }
+        break;
+      }
+
+      case 'ground_scuttle': {
+        // Scuttles along the solid forest floor (y = 592) - NEVER floats or teleports!
+        this.spr.y = 592;
+        this.spiderClimbPitch = 0;
+
+        if (this.target && !this.target.dead && (this.target.state === 'tangled' || this.target.spr.y >= 485)) {
+          const dx = this.target.spr.x - this.spr.x;
+          this.dir = dx >= 0 ? 1 : -1;
+          this.spr.x += this.dir * 185 * dt;
+
+          if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.target.spr.x, this.target.spr.y) < 56) {
+            this.scene.killBird(this.target, 'eaten');
+            this.scene.toast('The giant spider devoured the trapped bird!');
+            this.scene.burst(this.spr.x, this.spr.y, 0xa855f7, 10);
+            this.pause = 0.8;
+            this.target = undefined;
+          }
+        } else {
+          // No active tangled target: scuttle along the ground to nearest tree trunk to climb back up!
+          this.target = undefined;
+          const closestTreeIdx = trees.reduce((best, cur, idx) =>
+            Math.abs(cur.trunkX - this.spr.x) < Math.abs(trees[best].trunkX - this.spr.x) ? idx : best, 0);
+          const destTree = trees[closestTreeIdx];
+          const dx = destTree.trunkX - this.spr.x;
+          if (Math.abs(dx) <= 12) {
+            this.spr.x = destTree.trunkX;
+            this.spiderTreeIndex = closestTreeIdx;
+            this.spiderState = 'climb_trunk';
+            this.spiderClimbPitch = -Math.PI / 2; // ascend smoothly from ground up the trunk!
+            this.spiderTimer = 3.0;
+          } else {
+            this.dir = dx >= 0 ? 1 : -1;
+            this.spr.x += this.dir * 130 * dt;
+          }
+        }
+        break;
+      }
+    }
+
+    // Standard lethal bird check (not while mid-swing)
+    const b = this.scene.pickPredatorTarget(this);
+    if (b && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y) < 46 && this.spiderState !== 'web_swing') {
       this.scene.killBird(b, 'eaten');
       this.scene.toast('The giant spider snared a bird in silk!');
       this.pause = 1.0;
@@ -2025,67 +4725,649 @@ export class Predator {
   }
 
   private updateWeasel(dt: number, t: number) {
-    const tg = this.scene.nearestBird(this.spr.x, this.spr.y);
-    const tx = tg ? tg.spr.x : this.wx;
-    const ty = tg ? Math.min(tg.spr.y, 590) : 590;
-    const speed = 310; // high-speed aggressive serpentine sprint
-    const dx = tx - this.spr.x;
-    const dy = ty - this.spr.y;
-    this.dir = dx > 0 ? 1 : -1;
-    this.spr.x += this.dir * speed * dt;
-    if (Math.abs(dy) > 10) {
-      this.spr.y += Math.sign(dy) * 180 * dt;
+    this.weaselBurrowCd = Math.max(0, this.weaselBurrowCd - dt);
+    const tg = this.scene.pickPredatorTarget(this);
+    const trees = this.scene.currentLayout?.trees ?? [];
+    const groundY = 594;
+
+    if (this.weaselState === 'burrow') {
+      this.weaselTimer -= dt;
+      const dx = this.weaselTargetX - this.spr.x;
+      if (Math.abs(dx) > 12) {
+        this.dir = dx >= 0 ? 1 : -1;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 380 * dt, 70, W - 70);
+      }
+      this.spr.y = groundY + 12;
+      if (Math.random() < 0.42) {
+        this.scene.burst(this.spr.x + Phaser.Math.Between(-10, 10), 606, 0x78553a, 3);
+      }
+      if (this.weaselTimer <= 0 || Math.abs(dx) <= 16) {
+        this.spr.y = groundY;
+        this.scene.burst(this.spr.x, 606, 0x78553a, 14);
+        if (tg && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) < 160 && tg.spr.y >= 380) {
+          this.weaselState = 'lunge';
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          this.weaselVx = this.dir * 320;
+          this.weaselVy = -350;
+        } else {
+          this.weaselState = 'periscope';
+          this.weaselTimer = 0.32;
+        }
+      }
+      return;
     }
-    this.spr.y += Math.sin(t * 0.035) * 3;
-    if (tg && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) < 46) {
-      this.scene.killBird(tg, 'eaten');
-      this.scene.toast('The sly weasel ambushed your bird!');
-      this.pause = 0.4;
+
+    if (this.weaselState === 'lunge') {
+      this.weaselVy += 920 * dt;
+      this.spr.x = Phaser.Math.Clamp(this.spr.x + this.weaselVx * dt, 60, W - 60);
+      this.spr.y += this.weaselVy * dt;
+
+      if (tg && !tg.dead && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y) < 48) {
+        this.scene.killBird(tg, 'eaten');
+        this.scene.burst(tg.spr.x, tg.spr.y, 0xef4444, 12);
+        this.scene.toast('The sly weasel ambushed your bird!');
+        this.pause = 0.55;
+      }
+      if (this.spr.y >= groundY) {
+        this.spr.y = groundY;
+        this.weaselVx = 0;
+        this.weaselVy = 0;
+        this.weaselState = 'patrol';
+        this.weaselTimer = 0.6;
+      }
+      return;
     }
-    if (Math.abs(this.spr.x - this.wx) < 20) this.wx = Phaser.Math.Between(80, W - 80);
+
+    if (this.weaselState === 'climb_trunk') {
+      // Spiraling, bounding weasel scramble around the 3D trunk cylinder!
+      const tree = trees[this.weaselTreeIndex] ?? trees[0];
+      if (!tree) {
+        this.weaselState = 'lunge';
+        this.weaselVx = this.dir * 120;
+        this.weaselVy = -140;
+        return;
+      }
+      this.weaselTimer -= dt;
+      const gallopPulse = 1 + 0.32 * Math.sin(t * 0.022);
+      this.spr.y += this.weaselClimbDir * 195 * gallopPulse * dt;
+      // Subtle front-facing weave along the trunk cylinder (stays clearly visible, never spins sideways)
+      this.weaselSurfaceAngle = (this.dir >= 0 ? 0.28 : -0.28) + Math.sin(t * 0.0045) * 0.18;
+      this.spr.x = tree.trunkX + Math.sin(this.weaselSurfaceAngle) * 10;
+
+      const minY = (tree.topY ?? 180) + 28;
+      if (this.spr.y <= minY) {
+        this.weaselClimbDir = 1;
+      } else if (this.spr.y >= groundY) {
+        this.spr.y = groundY;
+        this.weaselState = 'patrol';
+        this.weaselTimer = 0.5;
+        return;
+      }
+
+      if (tg && !tg.dead) {
+        const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y);
+        if (dist < 48) {
+          this.scene.killBird(tg, 'eaten');
+          this.scene.burst(tg.spr.x, tg.spr.y, 0xef4444, 12);
+          this.scene.toast('The sly weasel ambushed your bird!');
+          this.pause = 0.55;
+          this.weaselClimbDir = 1;
+          return;
+        }
+        // Only leap off the trunk if bird is right beside the trunk in close pounce range
+        if (dist < 90 && Math.abs(tg.spr.x - this.spr.x) > 25) {
+          this.weaselState = 'lunge';
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          const dx = tg.spr.x - this.spr.x;
+          const dy = tg.spr.y - this.spr.y;
+          const d = Math.hypot(dx, dy) || 1;
+          this.weaselVx = (dx / d) * 320;
+          this.weaselVy = (dy / d) * 320 - 80;
+          return;
+        }
+      }
+
+      // Pathfinder: pick the branch (including sub-branches!) closest to the target bird,
+      // trace to its root branch on the trunk, and climb directly to that root socket!
+      if (tree.branches.length > 0) {
+        let bestGoalIdx = -1;
+        let bestScore = Infinity;
+        for (let i = 0; i < tree.branches.length; i++) {
+          const midPt = evaluateBranchPoint(tree.branches[i], 0.7, tree.branches);
+          const score = tg
+            ? Math.hypot(midPt.x - tg.spr.x, midPt.y - tg.spr.y)
+            : Math.abs(midPt.y - this.spr.y);
+          if (score < bestScore) {
+            bestScore = score;
+            bestGoalIdx = i;
+          }
+        }
+        if (bestGoalIdx >= 0) {
+          let rootIdx = bestGoalIdx;
+          let guard = 0;
+          while (tree.branches[rootIdx]?.parentBranchIndex !== undefined && guard++ < 6) {
+            rootIdx = tree.branches[rootIdx].parentBranchIndex!;
+          }
+          const rootBr = tree.branches[rootIdx];
+          if (rootBr) {
+            const dyRoot = rootBr.from[1] - this.spr.y;
+            if (Math.abs(dyRoot) <= 22) {
+              this.weaselBranchIndex = rootIdx;
+              this.weaselBranchU = 0;
+              this.weaselBranchDir = 1;
+              this.weaselState = 'dash_branch';
+              this.weaselTimer = 2.8;
+              return;
+            }
+            // Steer directly toward the target branch socket instead of grabbing lower branches
+            this.weaselClimbDir = dyRoot < 0 ? -1 : 1;
+            return;
+          }
+        }
+      }
+
+      if (this.weaselTimer <= 0) {
+        this.weaselClimbDir = 1;
+      }
+      return;
+    }
+
+    if (this.weaselState === 'dash_branch') {
+      // Bounding sprint along curved 3D tree branch (and hop onto child sub-branches!)
+      const tree = trees[this.weaselTreeIndex] ?? trees[0];
+      const br = tree?.branches?.[this.weaselBranchIndex];
+      if (!tree || !br) {
+        this.weaselState = 'climb_trunk';
+        this.weaselClimbDir = 1;
+        return;
+      }
+      this.weaselTimer -= dt;
+      const len = Math.hypot(br.x - br.from[0], br.y - br.from[1]) || 120;
+      const gallopPulse = 1 + 0.25 * Math.sin(t * 0.024);
+      this.weaselBranchU = Phaser.Math.Clamp(this.weaselBranchU + (215 / len) * gallopPulse * dt * this.weaselBranchDir, 0, 1);
+
+      const pt = evaluateBranchPoint(br, this.weaselBranchU, tree.branches);
+      this.spr.x = pt.x;
+      this.spr.y = pt.y - 6;
+      this.dir = Math.cos(pt.angle) * this.weaselBranchDir >= 0 ? 1 : -1;
+
+      // Check if a child sub-branch on this branch gets closer to the target bird
+      if (tg && this.weaselBranchDir > 0) {
+        const curDist = Math.hypot(br.x - tg.spr.x, br.y - tg.spr.y);
+        for (let i = 0; i < tree.branches.length; i++) {
+          const child = tree.branches[i];
+          if (child.parentBranchIndex !== this.weaselBranchIndex) continue;
+          const childU = child.tSocket ?? 0.6;
+          if (this.weaselBranchU >= childU - 0.06) {
+            const childDist = Math.hypot(child.x - tg.spr.x, child.y - tg.spr.y);
+            if (childDist + 20 < curDist) {
+              this.weaselBranchIndex = i;
+              this.weaselBranchU = 0.05;
+              this.weaselBranchDir = 1;
+              this.weaselTimer = 2.4;
+              return;
+            }
+          }
+        }
+      }
+
+      if (tg && !tg.dead) {
+        const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y);
+        if (dist < 48) {
+          this.scene.killBird(tg, 'eaten');
+          this.scene.burst(tg.spr.x, tg.spr.y, 0xef4444, 12);
+          this.scene.toast('The sly weasel ambushed your bird!');
+          this.pause = 0.55;
+          this.weaselBranchDir = -1;
+          return;
+        }
+        // Leap off the branch only when in tight, accurate pounce range
+        if (dist < 90 && (this.weaselBranchU > 0.25 || Math.abs(tg.spr.x - this.spr.x) > 28)) {
+          this.weaselState = 'lunge';
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          const dx = tg.spr.x - this.spr.x;
+          const dy = tg.spr.y - this.spr.y;
+          const d = Math.hypot(dx, dy) || 1;
+          this.weaselVx = (dx / d) * 340;
+          this.weaselVy = (dy / d) * 340 - 90;
+          return;
+        }
+      }
+
+      if (this.weaselBranchU >= 0.96 && this.weaselBranchDir > 0) {
+        if (tg && tg.spr.y > this.spr.y + 40) {
+          // Drop/leap off the branch tip toward lower prey
+          this.weaselState = 'lunge';
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          this.weaselVx = this.dir * 210;
+          this.weaselVy = -140;
+        } else {
+          this.weaselBranchDir = -1;
+        }
+      } else if (this.weaselBranchU <= 0.04 && this.weaselBranchDir < 0) {
+        this.weaselState = 'climb_trunk';
+        this.weaselClimbDir = 1;
+        this.weaselTimer = 1.6;
+      } else if (this.weaselTimer <= 0) {
+        this.weaselBranchDir = -1;
+      }
+      return;
+    }
+
+    this.spr.y = groundY;
+
+    if (this.weaselState === 'periscope') {
+      // Rear up tall on hind legs scanning before a high-speed dash
+      this.weaselTimer -= dt;
+      if (tg) {
+        this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+        this.weaselTargetX = Phaser.Math.Clamp(tg.spr.x, 70, W - 70);
+      }
+      if (this.weaselTimer <= 0) {
+        this.weaselState = 'dash';
+        this.weaselTimer = 2.5;
+      }
+      return;
+    }
+
+    if (this.weaselState === 'dash') {
+      this.weaselTimer -= dt;
+
+      // If target bird is perched or flying in/near a tree (or on a branch < 510), sprint to the trunk & climb!
+      const climbTreeIdx =
+        tg && tg.spr.y < 510 && trees.length > 0
+          ? trees.reduce((bestIdx, cur, idx, arr) =>
+              Math.abs(cur.trunkX - tg.spr.x) < Math.abs(arr[bestIdx].trunkX - tg.spr.x) ? idx : bestIdx, 0)
+          : -1;
+      const climbTree = climbTreeIdx >= 0 && Math.abs(trees[climbTreeIdx].trunkX - tg!.spr.x) < 340 ? trees[climbTreeIdx] : undefined;
+
+      const targetX = climbTree ? climbTree.trunkX : (tg ? tg.spr.x : this.wx);
+      const dx = targetX - this.spr.x;
+      if (Math.abs(dx) > 14) {
+        this.dir = dx >= 0 ? 1 : -1;
+        const weave = Math.sin(t * 0.018) * 24;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + (this.dir * 335 + weave) * dt, 70, W - 70);
+      }
+
+      if (climbTree && Math.abs(this.spr.x - climbTree.trunkX) < 26) {
+        this.weaselTreeIndex = climbTreeIdx;
+        this.weaselState = 'climb_trunk';
+        this.weaselClimbDir = -1;
+        this.weaselTimer = 2.6;
+        return;
+      }
+
+      if (tg && !tg.dead) {
+        const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y);
+        if (dist < 48) {
+          this.scene.killBird(tg, 'eaten');
+          this.scene.burst(tg.spr.x, tg.spr.y, 0xef4444, 12);
+          this.scene.toast('The sly weasel ambushed your bird!');
+          this.pause = 0.55;
+          this.weaselState = 'patrol';
+          return;
+        }
+        if (!climbTree && Math.abs(tg.spr.x - this.spr.x) < 120 && tg.spr.y >= 380 && tg.spr.y < 555) {
+          this.weaselState = 'lunge';
+          this.dir = tg.spr.x >= this.spr.x ? 1 : -1;
+          this.weaselVx = this.dir * 340;
+          this.weaselVy = -360;
+          this.scene.burst(this.spr.x, 606, 0x78553a, 6);
+          return;
+        }
+      }
+      if (this.weaselTimer <= 0) {
+        if (this.weaselBurrowCd <= 0 && tg) {
+          this.weaselState = 'burrow';
+          this.weaselTimer = 0.85;
+          this.weaselBurrowCd = 5.0;
+          this.weaselTargetX = Phaser.Math.Clamp(tg.spr.x, 80, W - 80);
+          this.scene.burst(this.spr.x, 606, 0x78553a, 10);
+        } else {
+          this.weaselState = 'patrol';
+          this.weaselTimer = 0.7;
+        }
+      }
+      return;
+    }
+
+    // Patrol: brisk bounding trot along the forest floor (or climb nearby tree to scout)
+    this.weaselTimer -= dt;
+    const dxPatrol = this.wx - this.spr.x;
+    this.dir = dxPatrol >= 0 ? 1 : -1;
+    this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 165 * dt, 70, W - 70);
+    if (Math.abs(dxPatrol) < 20) this.wx = Phaser.Math.Between(90, W - 90);
+
+    // Proactively scramble up a nearby tree trunk when patrolling past it
+    if (this.weaselTimer <= 0 && trees.length > 0) {
+      const nearTreeIdx = trees.findIndex((tr) => Math.abs(tr.trunkX - this.spr.x) < 28);
+      if (nearTreeIdx >= 0 && (!tg || tg.spr.y < 520)) {
+        this.weaselTreeIndex = nearTreeIdx;
+        this.weaselState = 'climb_trunk';
+        this.weaselClimbDir = -1;
+        this.weaselTimer = 2.6;
+        return;
+      }
+    }
+
+    if (tg && !tg.dead && this.weaselTimer <= 0) {
+      const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, tg.spr.x, tg.spr.y);
+      if (dist < 420 || tg.spr.y < 510) {
+        this.weaselState = 'periscope';
+        this.weaselTimer = 0.36;
+      }
+    }
   }
 
   private updateGlutton(dt: number, _t: number) {
-    this.bar.clear();
-    const w = 70;
-    this.bar.fillStyle(0x000000, 0.6);
-    this.bar.fillRoundedRect(this.spr.x - w / 2, this.spr.y - this.radius - 14, w, 9, 4);
-    this.bar.fillStyle(0x84cc16, 1);
-    this.bar.fillRoundedRect(this.spr.x - w / 2 + 1, this.spr.y - this.radius - 13, (w - 2) * Math.min(1, this.foodsEaten / this.maxFoods), 7, 3);
+    this.bearSwipeT = Math.max(0, this.bearSwipeT - dt);
+    this.bearChompT = Math.max(0, this.bearChompT - dt);
+    this.bearRoarCd = Math.max(0, this.bearRoarCd - dt);
+    this.bearAttackCd = Math.max(0, this.bearAttackCd - dt);
 
-    // Glutton seeks food pellets on screen (Gus mechanic!)
-    const food = this.scene.nearestFood(this.spr.x, this.spr.y);
+    // Vertical leap / tree-climb physics (grounded at y = 588)
+    if (!this.bearClimbingTree) {
+      if (this.spr.y < 588 || this.bearJumpVy < 0) {
+        this.bearJumpVy += 820 * dt;
+        this.spr.y += this.bearJumpVy * dt;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 165 * dt, 80, W - 80);
+        if (this.spr.y >= 588) {
+          this.spr.y = 588;
+          this.bearJumpVy = 0;
+        }
+      } else {
+        this.spr.y = 588;
+      }
+    }
+    const isAirborne = !this.bearClimbingTree && this.spr.y < 586;
+
+    this.bar.clear();
+    if (this.scene.hasCompanion('owl')) {
+      const w = 84;
+      this.bar.fillStyle(0x000000, 0.6);
+      this.bar.fillRoundedRect(this.spr.x - w / 2, this.spr.y - this.radius - 28, w, 9, 4);
+      this.bar.fillStyle(0x84cc16, 1);
+      this.bar.fillRoundedRect(this.spr.x - w / 2 + 1, this.spr.y - this.radius - 27, (w - 2) * Math.min(1, this.foodsEaten / this.maxFoods), 7, 3);
+    }
+
+    // 1. Seek dropped bird food (leaves tree if food drops!)
+    const food = !isAirborne ? this.scene.nearestFood(this.spr.x, this.spr.y) : undefined;
     if (food && !food.eaten) {
-      const reached = this.moveTo(food.img.x, food.img.y, 120, dt);
-      if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, food.img.x, food.img.y) < 28) {
+      if (this.bearClimbingTree && this.spr.y < 580) {
+        // Climb quickly back down to grab the food
+        this.bearStanding = false;
+        this.spr.y = Math.min(588, this.spr.y + 180 * dt);
+        if (this.spr.y >= 588) this.bearClimbingTree = false;
+        return;
+      }
+      this.bearClimbingTree = false;
+      const dx = food.img.x - this.spr.x;
+      this.dir = dx >= 0 ? 1 : -1;
+      const reachedX = Math.abs(dx) < 82;
+      if (!reachedX) {
+        this.bearStanding = false;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 135 * dt, 80, W - 80);
+      } else {
+        this.bearStanding = food.img.y < 515;
+      }
+      if (Math.abs(dx) < 92 && food.img.y >= 360) {
+        if (this.bearStanding) this.bearSwipeT = 0.35;
+        this.bearChompT = 0.4;
         this.scene.eatGluttonFood(food, this);
         this.pause = 0.3;
       }
       return;
     }
 
-    // If no food, slowly wanders toward birds to force player feeding
-    const prey = this.scene.nearestBird(this.spr.x, this.spr.y);
+    // 2. Smart Predator AI: predict bird movement, leap-swipe mid-air, slam OR climb trees!
+    const prey = this.scene.pickPredatorTarget(this);
     if (prey && !prey.dead) {
-      const reached = this.moveTo(prey.spr.x, prey.spr.y, 75, dt);
-      if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, prey.spr.x, prey.spr.y) < 26) {
-        this.scene.killBird(prey, 'eaten');
-        this.pause = 0.8;
+      const leadX = Phaser.Math.Clamp(prey.spr.x + ((prey as any).vx ?? 0) * 0.35, 80, W - 80);
+      const dx = leadX - this.spr.x;
+      const absDx = Math.abs(dx);
+      if (absDx > 14) this.dir = dx >= 0 ? 1 : -1;
+
+      if (isAirborne) {
+        // Mid-leap paw swipe toward predicted bird position (never pause/freeze mid-air!)
+        this.bearStanding = true;
+        if (absDx > 14) {
+          this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 155 * dt, 80, W - 80);
+        }
+        if (this.bearAttackCd <= 0 && Phaser.Math.Distance.Between(this.spr.x, this.spr.y - 50, prey.spr.x, prey.spr.y) < 115) {
+          this.bearChompT = 0.45;
+          this.bearAttackCd = 0.35;
+          this.scene.killBird(prey, 'eaten');
+          this.scene.burst(prey.spr.x, prey.spr.y, 0xef4444, 14);
+        }
+        return;
+      }
+
+      if (this.bearClimbingTree) {
+        // Climbing tree trunk & walking out onto branches to reach perched birds!
+        this.bearTreeT += dt;
+        const dyPrey = prey.spr.y - this.spr.y;
+        const distToPrey = Phaser.Math.Distance.Between(this.spr.x, this.spr.y - 30, prey.spr.x, prey.spr.y);
+        if (this.bearAttackCd <= 0 && distToPrey < 120) {
+          this.bearStanding = true;
+          this.bearSwipeT = 0.55;
+          this.bearChompT = 0.45;
+          this.bearAttackCd = 0.35;
+          this.scene.killBird(prey, 'eaten');
+          this.scene.burst(prey.spr.x, prey.spr.y, 0xef4444, 12);
+          this.scene.toast('The Black Bear climbed the tree and swiped a bird!');
+          this.bearClimbingTree = false;
+          this.bearTreeT = 0;
+          this.pause = 0.8;
+          return;
+        }
+        if (Math.abs(prey.spr.x - this.bearTreeTrunkX) > 260 || prey.spr.y > 495 || this.bearTreeT > 4.2) {
+          // Prey moved off-tree or climb timed out: hop/climb down cleanly so we never get stuck
+          this.bearClimbingTree = false;
+          this.bearTreeT = 0;
+          this.bearStanding = false;
+          this.bearJumpVy = -140;
+          return;
+        }
+
+        const targetY = Phaser.Math.Clamp(prey.spr.y + 22, 200, 588);
+        this.spr.y += Math.sign(targetY - this.spr.y) * Math.min(Math.abs(targetY - this.spr.y), 115 * dt);
+        if (Math.abs(dyPrey) < 75) {
+          // Walk horizontally along the branch toward the perched bird
+          const branchTargetX = Phaser.Math.Clamp(prey.spr.x, Math.max(80, this.bearTreeTrunkX - 210), Math.min(W - 80, this.bearTreeTrunkX + 210));
+          const dxBranch = branchTargetX - this.spr.x;
+          if (Math.abs(dxBranch) > 18) {
+            this.dir = dxBranch >= 0 ? 1 : -1;
+            this.spr.x += this.dir * Math.min(Math.abs(dxBranch), 115 * dt);
+            this.bearStanding = false;
+          } else {
+            this.bearStanding = true;
+            if (this.bearSwipeT <= 0) this.bearSwipeT = 0.5;
+          }
+        } else {
+          this.bearStanding = false;
+        }
+        return;
+      }
+
+      if (this.bearAttackCd <= 0 && absDx < 115 && prey.spr.y >= 490) {
+        // Stand up on 2 legs and lunge closer, then swipe when in paw reach!
+        this.bearStanding = true;
+        if (absDx > 20) {
+          this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 135 * dt, 80, W - 80);
+        }
+        if (this.bearSwipeT <= 0) this.bearSwipeT = 0.55;
+        if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y - 45, prey.spr.x, prey.spr.y) < 125) {
+          this.bearChompT = 0.45;
+          this.bearAttackCd = 0.3;
+          this.scene.killBird(prey, 'eaten');
+          this.scene.burst(prey.spr.x, prey.spr.y, 0xef4444, 12);
+          this.scene.toast('The Black Bear swiped a bird out of the air!');
+          this.pause = 0.45;
+        }
+      } else if (this.bearAttackCd <= 0 && absDx < 145 && prey.spr.y >= 395 && prey.spr.y < 490) {
+        // Punchy medium-height bear lunge/hop to swat low-mid birds!
+        this.bearStanding = true;
+        this.bearSwipeT = 0.65;
+        const neededHeight = Math.min(135, Math.max(75, 588 - prey.spr.y + 15));
+        this.bearJumpVy = -Math.min(455, Math.sqrt(2 * 820 * neededHeight));
+        this.scene.burst(this.spr.x, 608, 0x78716c, 10);
+      } else if (prey.spr.y < 395) {
+        // High/perched bird: charge nearest tree to ROAR & SLAM it down!
+        const trees = this.scene.currentLayout?.trees;
+        const targetTree = trees && trees.length > 0
+          ? trees.reduce((best, cur) =>
+              Math.abs(cur.trunkX - prey.spr.x) < Math.abs(best.trunkX - prey.spr.x) ? cur : best, trees[0])
+          : undefined;
+        if (targetTree && Math.abs(targetTree.trunkX - prey.spr.x) < 280) {
+          const dxTree = targetTree.trunkX - this.spr.x;
+          if (Math.abs(dxTree) > 75) {
+            this.bearStanding = false;
+            this.dir = dxTree >= 0 ? 1 : -1;
+            this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 150 * dt, 80, W - 80);
+          } else if (this.bearRoarCd <= 0) {
+            // Stand on 2 legs and SLAM the tree trunk!
+            this.bearStanding = true;
+            this.bearSwipeT = 0.65;
+            this.bearRoarCd = 2.6;
+            this.scene.cameras.main.shake(220, 0.006);
+            this.scene.burst(targetTree.trunkX, 560, 0x22c55e, 10);
+            this.scene.floatText(this.spr.x, this.spr.y - 125, '🐻 *ROAR & TREE SLAM!*', '#fde047', '#451a03');
+            for (const b of this.scene.birds) {
+              if (!b.dead && !b.hidden && Math.abs(b.spr.x - targetTree.trunkX) < 290) {
+                b.knockdown(targetTree.trunkX, b.spr.y - 10);
+              }
+            }
+          } else {
+            // Face prey near the trunk without ping-ponging across trunkX
+            this.bearStanding = false;
+            this.dir = prey.spr.x >= this.spr.x ? 1 : -1;
+          }
+        } else {
+          // Open sky: charge underneath predicted X
+          this.bearStanding = false;
+          if (absDx > 24) {
+            this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 155 * dt, 80, W - 80);
+          }
+        }
+      } else {
+        // Charge on all 4 legs toward predicted prey position
+        this.bearStanding = false;
+        if (absDx > 24) {
+          this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 155 * dt, 80, W - 80);
+        }
       }
     } else {
-      this.moveTo(this.wx, this.wy, 70, dt);
-      if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.wx, this.wy) < 20) {
-        this.wx = Phaser.Math.Between(100, W - 100);
-        this.wy = Phaser.Math.Between(150, 480);
+      if (this.bearClimbingTree) {
+        this.bearStanding = false;
+        this.spr.y = Math.min(588, this.spr.y + 150 * dt);
+        if (this.spr.y >= 588) this.bearClimbingTree = false;
+        return;
+      }
+      this.bearStanding = false;
+      const dx = this.wx - this.spr.x;
+      if (Math.abs(dx) > 18) {
+        this.dir = dx >= 0 ? 1 : -1;
+        this.spr.x = Phaser.Math.Clamp(this.spr.x + this.dir * 75 * dt, 80, W - 80);
+      } else {
+        this.wx = Phaser.Math.Between(120, W - 120);
       }
     }
   }
 
+  private updateDrone(dt: number, t: number) {
+    // Tactical quad-rotor hover: locks onto 1-3 birds (Insaniquarium Destructor style!) with visible target reticles before firing a salvo!
+    const livingBirds = this.scene.birds.filter((b) => !b.dead && !(b as any).hidden);
+    this.droneLockTargets = this.droneLockTargets.filter((b) => !b.dead && !(b as any).hidden);
+    const primaryTarget =
+      this.droneLockTargets[0] ??
+      (livingBirds.length > 0 ? (this.scene.pickPredatorTarget(this) ?? livingBirds[0]) : undefined);
+
+    if (primaryTarget) {
+      // Hover above and slightly offset from primary target so missile pods have a clean firing arc
+      const desiredX = Phaser.Math.Clamp(primaryTarget.spr.x + Math.sin(t * 0.0018 + this.phase) * 140, 120, W - 120);
+      const desiredY = Phaser.Math.Clamp(primaryTarget.spr.y - 135, 95, 240);
+      this.moveTo(desiredX, desiredY, 175, dt);
+      this.dir = primaryTarget.spr.x >= this.spr.x ? 1 : -1;
+    } else {
+      const fx = W / 2 + Math.sin(t * 0.0013 + this.phase) * 380;
+      const fy = 135 + Math.cos(t * 0.0020 + this.phase) * 30;
+      this.moveTo(fx, fy, 155, dt);
+    }
+
+    this.missileCooldown -= dt;
+
+    // 1.35s Lock-On Warning Telegraph: lock 1-3 distinct birds and draw laser + target reticle on each!
+    if (livingBirds.length > 0 && this.missileCooldown <= 1.35 && this.missileCooldown > 0) {
+      if (this.droneLockTargets.length === 0) {
+        const salvoCount = Math.min(livingBirds.length, Phaser.Math.Between(1, 3));
+        const pool = [...livingBirds];
+        if (primaryTarget) {
+          this.droneLockTargets.push(primaryTarget);
+          const idx = pool.indexOf(primaryTarget);
+          if (idx >= 0) pool.splice(idx, 1);
+        }
+        Phaser.Utils.Array.Shuffle(pool);
+        while (this.droneLockTargets.length < salvoCount && pool.length > 0) {
+          const next = pool.pop();
+          if (next) this.droneLockTargets.push(next);
+        }
+      }
+
+      const lockPct = 1 - Math.max(0, this.missileCooldown / 1.35);
+      const flash = Math.sin(t * (0.02 + lockPct * 0.035)) > 0;
+      const reticleCol = this.missileCooldown < 0.4 && flash ? 0xfacc15 : 0xef4444;
+      const sx = this.spr.x + this.dir * 18;
+      const sy = this.spr.y + 4;
+      const rad = 20 + (1 - lockPct) * 24;
+
+      for (const lockBird of this.droneLockTargets) {
+        const tx = lockBird.spr.x;
+        const ty = lockBird.spr.y;
+        this.bar.lineStyle(1.6 + lockPct * 1.4, reticleCol, 0.32 + lockPct * 0.45);
+        this.bar.lineBetween(sx, sy, tx, ty);
+
+        this.bar.lineStyle(2.5, reticleCol, 0.88);
+        this.bar.strokeCircle(tx, ty, rad);
+        this.bar.lineStyle(2.0, reticleCol, 0.95);
+        this.bar.lineBetween(tx - rad - 7, ty, tx - rad + 5, ty);
+        this.bar.lineBetween(tx + rad - 5, ty, tx + rad + 7, ty);
+        this.bar.lineBetween(tx, ty - rad - 7, tx, ty - rad + 5);
+        this.bar.lineBetween(tx, ty + rad - 5, tx, ty + rad + 7);
+      }
+    }
+
+    if (this.missileCooldown <= 0 && (this.droneLockTargets.length > 0 || primaryTarget)) {
+      const salvo = this.droneLockTargets.length > 0 ? this.droneLockTargets : [primaryTarget!];
+      this.missileCooldown = Math.max(2.6, 3.6 - (this.scene.level - 1) * 0.1) + Math.random() * 0.6;
+      salvo.forEach((b, i) => {
+        const spreadY = (i - (salvo.length - 1) * 0.5) * 14;
+        this.scene.launchMissile(this.spr.x + this.dir * 16, this.spr.y + 14 + spreadY, b);
+      });
+      this.scene.burst(this.spr.x + this.dir * 18, this.spr.y + 14, 0xef4444, 8);
+      this.scene.floatText(
+        this.spr.x,
+        this.spr.y - 26,
+        salvo.length > 1 ? `🚀 SALVO x${salvo.length}!` : '🚀 MISSILE LOCK!',
+        '#fca5a5',
+        '#450a0a'
+      );
+      this.droneLockTargets = [];
+    }
+  }
+
   private updateBombardier(dt: number, t: number) {
-    // Dynamic Figure-8 (Infinity-Loop) Aerial Strafing pattern
-    const fx = W / 2 + Math.sin(t * 0.0022 + this.phase) * 380;
-    const fy = 115 + Math.sin(2 * (t * 0.0022 + this.phase)) * 50;
-    this.moveTo(fx, fy, 190, dt);
+    // Wide sweeping aerial strafing passes; dips toward a target bird right before spraying
+    const livingBirds = this.scene.birds.filter((b) => !b.dead && !(b as any).hidden);
+    if (this.missileCooldown <= 1.8 && livingBirds.length > 0) {
+      const nearest = this.scene.pickPredatorTarget(this) ?? livingBirds[0];
+      const tx = nearest.spr.x;
+      const ty = Math.max(95, nearest.spr.y - 55);
+      this.moveTo(tx, ty, 225, dt);
+    } else {
+      const fx = W / 2 + Math.sin(t * 0.0014 + this.phase) * 440;
+      const fy = 115 + Math.cos(t * 0.0021 + this.phase) * 35;
+      this.moveTo(fx, fy, 190, dt);
+    }
 
     // Jet engine exhaust smoke contrails
     if (Math.random() < 0.35) {
@@ -2094,65 +5376,129 @@ export class Predator {
 
     this.missileCooldown -= dt;
     if (this.missileCooldown <= 0) {
-      this.missileCooldown = 6.0 + Math.random() * 2.5;
-      const livingBirds = this.scene.birds.filter((b) => !b.dead);
-      if (livingBirds.length > 0) {
-        const target = Phaser.Utils.Array.GetRandom(livingBirds);
-        // Dramatic target lock-on warning
-        this.scene.burst(target.spr.x, target.spr.y, 0xef4444, 12);
-        this.scene.floatText(target.spr.x, target.spr.y - 30, '🎯 TARGET LOCKED! ⚠️', '#ef4444', '#450a0a');
-        this.scene.cameras.main.shake(140, 0.004);
-        this.scene.toast('🚨 LETHAL GUIDED MISSILE INCOMING! Click to intercept!');
-        this.scene.launchMissile(this.spr.x, this.spr.y + 15, target);
-        this.scene.floatText(this.spr.x, this.spr.y - 25, '🚀 MISSILE LAUNCHED!', '#ef4444', '#450a0a');
-      }
+      this.missileCooldown = 4.5 + Math.random() * 1.5;
+      // Spray boiling toxic fog directly from the beetle's rear abdomen nozzle!
+      const nozzleX = this.spr.x - this.dir * 32;
+      const nozzleY = this.spr.y + 10;
+      this.scene.spawnPoisonCloud(nozzleX, nozzleY, -this.dir * 24);
+      this.scene.floatText(this.spr.x, this.spr.y - 25, '☠️ ACID FOG!', '#a3e635', '#1a2e05');
     }
   }
 
-  private updateVulture(dt: number) {
-    this.vultureTimer -= dt;
+  private steerVulture(tx: number, ty: number, speed: number, turnRate: number, dt: number) {
+    const lvlScale = 1.0 + Math.min(0.35, Math.max(0, (this.scene.level - 1) * 0.025));
+    const frogSlow = (this.kind === 'hawk' || this.kind === 'bat' || this.kind === 'crow') && this.scene.hasCompanion('frog') ? 0.90 : 1;
+    const rlSpeed = this.scene.roguelikeState?.predatorSpeedMult ?? 1;
+    const effectiveSpeed = speed * lvlScale * frogSlow * rlSpeed;
+    const dx = tx - this.spr.x;
+    const dy = ty - this.spr.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 6) return true;
 
+    const desiredVx = (dx / d) * effectiveSpeed;
+    const desiredVy = (dy / d) * effectiveSpeed;
+    const blend = 1 - Math.exp(-turnRate * dt);
+    this.vultureVx += (desiredVx - this.vultureVx) * blend;
+    this.vultureVy += (desiredVy - this.vultureVy) * blend;
+
+    this.spr.x += this.vultureVx * dt;
+    this.spr.y += this.vultureVy * dt;
+
+    // Hysteresis on horizontal facing so steep dives/climbs never jitter left/right
+    if (this.vultureVx > 22) this.dir = 1;
+    else if (this.vultureVx < -22) this.dir = -1;
+
+    this.spr.rotation = Phaser.Math.Clamp((this.vultureVy / Math.max(60, effectiveSpeed)) * 0.35 * this.dir, -0.5, 0.5);
+    return d < effectiveSpeed * dt + 8;
+  }
+
+  private updateVulture(dt: number) {
     if (this.vultureState === 'active') {
       if (this.vultureTimer <= 0) {
+        this.vultureLunging = false;
         this.enterVultureDormant();
         return;
       }
 
-      const prey = this.scene.nearestBird(this.spr.x, this.spr.y);
+      this.vultureRetargetT -= dt;
+      if (
+        !this.vultureTarget ||
+        this.vultureTarget.dead ||
+        (this.vultureTarget as any).hidden ||
+        this.vultureRetargetT <= 0
+      ) {
+        const candidate = this.scene.pickPredatorTarget(this);
+        if (
+          !this.vultureTarget ||
+          this.vultureTarget.dead ||
+          (this.vultureTarget as any).hidden ||
+          (candidate &&
+            Phaser.Math.Distance.Between(this.spr.x, this.spr.y, candidate.spr.x, candidate.spr.y) + 90 <
+              Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.vultureTarget.spr.x, this.vultureTarget.spr.y))
+        ) {
+          this.vultureTarget = candidate;
+        }
+        this.vultureRetargetT = 0.55;
+      }
+
+      const prey = this.vultureTarget;
       if (prey && !prey.dead) {
         const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, prey.spr.x, prey.spr.y);
-        const lungeSpeed = dist < 140 ? 220 : 130; // aggressive snapping lunge when close
-        const reached = this.moveTo(prey.spr.x, prey.spr.y, lungeSpeed, dt);
+        // Smooth continuous acceleration as it closes in (no sudden speed jump)
+        const lungeBlend = dist < 180 ? 1 - dist / 180 : 0;
+        const speed = Phaser.Math.Linear(135, 230, lungeBlend);
+        this.vultureLunging = dist < 150;
+        const reached = this.steerVulture(prey.spr.x, prey.spr.y, speed, 5.2, dt);
         if (reached || dist < 36) {
           this.scene.killBird(prey, 'eaten');
-          this.scene.floatText(this.spr.x, this.spr.y - 40, 'CHOMP! DELICIOUS!', '#ef4444', '#450a0a');
-          this.pause = 0.8;
-          this.enterVultureDormant();
+          this.vultureTarget = undefined;
+          this.vultureLunging = false;
+          this.scene.floatText(this.spr.x, this.spr.y - 40, '🪲 CRUNCH!', '#ef4444', '#450a0a');
         }
       } else {
-        this.moveTo(this.wx, this.wy, 90, dt);
-        if (Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.wx, this.wy) < 20) {
+        this.vultureLunging = false;
+        const reachedWp = this.steerVulture(this.wx, this.wy, 95, 3.6, dt);
+        if (reachedWp || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.wx, this.wy) < 24) {
           this.wx = Phaser.Math.Between(150, W - 150);
           this.wy = Phaser.Math.Between(120, 380);
         }
       }
     } else {
+      // Fly to surface first; only clamp shut, glow, and regenerate after landing!
+      if (!this.vultureLanded) {
+        this.vultureLunging = false;
+        const arrived = this.steerVulture(this.vultureLandX, this.vultureLandY, 210, 5.8, dt);
+        if (arrived || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, this.vultureLandX, this.vultureLandY) < 12) {
+          this.spr.x = this.vultureLandX;
+          this.spr.y = this.vultureLandY;
+          this.vultureVx = 0;
+          this.vultureVy = 0;
+          this.vultureLanded = true;
+          this.vultureTimer = 5.5;
+          this.spr.rotation = 0;
+          this.scene.burst(this.spr.x, this.spr.y, 0x34d399, 20);
+          this.scene.floatText(this.spr.x, this.spr.y - 45, '🛡️ REGENERATING! (DO NOT HIT!)', '#34d399', '#064e3b');
+          this.scene.toast('The Titan Scarab landed and clamped shut to regenerate! STOP attacking!');
+        }
+        return;
+      }
+
+      this.vultureVx = 0;
+      this.vultureVy = 0;
+      this.hp = Math.min(this.maxHp, this.hp + 3.0 * dt);
       if (this.vultureTimer <= 0) {
         this.enterVultureActive();
         return;
       }
-
-      this.spr.y += Math.sin(this.phase + this.vultureTimer * 3) * 18 * dt;
-      this.spr.x += Math.cos(this.phase + this.vultureTimer * 1.5) * 25 * dt;
-      this.spr.rotation = Math.sin(this.vultureTimer * 2) * 0.08;
+      this.spr.rotation = 0;
 
       if (Math.random() < 0.04) {
         this.scene.floatText(
           this.spr.x + Phaser.Math.Between(-20, 20),
           this.spr.y - 35,
-          'zzz',
-          '#7dd3fc',
-          '#0284c7'
+          '+HP 💚',
+          '#34d399',
+          '#064e3b'
         );
       }
     }
@@ -2169,8 +5515,10 @@ export class VoidOrb {
   destroyed = false;
   radius = 24;
 
-  constructor(public scene: AviaryScene, x: number, y: number, targetPet: Pet) {
+  constructor(public scene: AviaryScene, x: number, y: number, targetPet: Pet, speed = 195, hp = 2) {
     this.targetPet = targetPet;
+    this.speed = speed;
+    this.hp = hp;
     const spr = scene.add.container(x, y).setDepth(23);
     const aura = scene.add.circle(0, 0, 26, 0xf97316, 0.45);
     const core = scene.add.image(0, 0, 'boss_dino_boulder');
@@ -2227,7 +5575,7 @@ export class VoidOrb {
     this.scene.burst(this.spr.x, this.spr.y, 0xf97316, 16);
     this.scene.burst(this.spr.x, this.spr.y, 0xfde047, 12);
     if (byPlayer) {
-      this.scene.dropCoin(this.spr.x, this.spr.y, 35, 'drop_seed_ruby');
+      this.scene.dropCoin(this.spr.x, this.spr.y, 45, 'drop_seed_ruby');
     }
     this.spr.destroy();
   }
@@ -2238,7 +5586,7 @@ export class VoidOrb {
     this.scene.burst(this.spr.x, this.spr.y, 0xef4444, 16);
     this.scene.cameras.main.shake(160, 0.005);
 
-    this.scene.hitCompanionPet(this.targetPet);
+    this.scene.hitCompanionPet(this.targetPet, 45);
     this.spr.destroy();
   }
 }
@@ -2266,11 +5614,12 @@ export class ShadowRocBoss {
   ty = 160;
   dir = 1;
   phaseAnimTime = 0;
-  minionTimer = 12.0;
-  voidOrbTimer = 5.0;
-  petAttackTimer = 3.5;
+  minionTimer = 5.5;
+  voidOrbTimer = 3.2;
+  petAttackTimer = 4.2;
   swoopState: 'cruise' | 'swoop' | 'ascend' = 'cruise';
   swoopTimer = 0;
+  swoopHits = 0;
   swoopTargetX = 500;
 
   constructor(public scene: AviaryScene) {
@@ -2361,6 +5710,7 @@ export class ShadowRocBoss {
   }
 
   renderHpBar() {
+    this.hpBarContainer.setVisible(true);
     this.hpFill.clear();
     const pct = Phaser.Math.Clamp(this.hp / this.maxHp, 0, 1);
     const barW = 540 * pct;
@@ -2420,16 +5770,33 @@ export class ShadowRocBoss {
           }
           if (this.swoopTimer <= 0) {
             this.swoopState = 'swoop';
-            this.swoopTimer = 2.2;
+            this.swoopTimer = 2.4;
+            this.swoopHits = 0;
             this.swoopTargetX = Phaser.Math.Between(200, W - 200);
+            this.scene.floatText(this.spr.x, this.spr.y + 30, '⚠️ DIVE SWOOP! SHOOT TO INTERRUPT!', '#fbbf24', '#7c2d12');
           }
           break;
         }
         case 'swoop': {
           this.swoopTimer -= dt;
-          this.spr.y = Phaser.Math.Linear(this.spr.y, 310, 0.08);
-          this.spr.x = Phaser.Math.Linear(this.spr.x, this.swoopTargetX, 0.06);
-          if (this.swoopTimer <= 0 || this.spr.y >= 295) {
+          this.spr.y = Phaser.Math.Linear(this.spr.y, 430, 0.085);
+          this.spr.x = Phaser.Math.Linear(this.spr.x, this.swoopTargetX, 0.07);
+          if (this.swoopTimer <= 0 || this.spr.y >= 400) {
+            // Primal Shockwave hits nearby active pets if swoop wasn't interrupted
+            this.scene.cameras.main.shake(320, 0.012);
+            this.scene.burst(this.spr.x, this.spr.y + 20, 0xf97316, 24);
+            this.scene.burst(this.spr.x, this.spr.y + 20, 0xef4444, 18);
+            this.scene.floatText(this.spr.x, this.spr.y - 25, '💥 PRIMAL SHOCKWAVE!', '#ef4444', '#450a0a');
+            const activePets = this.scene.pets
+              .filter((p) => !p.fainted && p.stunTimer <= 0)
+              .sort((a, b) => {
+                const ax = a.img?.x ?? a.flyer?.spr.x ?? 500;
+                const bx = b.img?.x ?? b.flyer?.spr.x ?? 500;
+                return Math.abs(ax - this.spr.x) - Math.abs(bx - this.spr.x);
+              });
+            for (const target of activePets.slice(0, 2)) {
+              this.scene.hitCompanionPet(target, 50);
+            }
             this.swoopState = 'ascend';
             this.swoopTimer = 2.0;
           }
@@ -2459,28 +5826,24 @@ export class ShadowRocBoss {
       }
     }
 
-    // Minion summoning (Phase 1 & 3)
-    if (this.phase === 1 || this.phase === 3) {
-      this.minionTimer -= dt;
-      if (this.minionTimer <= 0) {
-        this.minionTimer = this.phase === 3 ? 16.0 : 13.0;
-        this.summonMinions();
-      }
+    // Minion summoning across ALL 3 phases with escalating pressure
+    this.minionTimer -= dt;
+    if (this.minionTimer <= 0) {
+      this.minionTimer = this.phase === 3 ? 5.5 : this.phase === 2 ? 7.0 : 8.5;
+      this.summonMinions();
     }
 
-    // Void Orbs targeting pets (Phase 2 & 3)
-    if (this.phase >= 2) {
-      this.voidOrbTimer -= dt;
-      if (this.voidOrbTimer <= 0) {
-        this.voidOrbTimer = this.phase === 3 ? 3.5 : 4.8;
-        this.fireVoidOrb();
-      }
+    // Magma Boulders (Void Orbs) targeting pets across ALL 3 phases
+    this.voidOrbTimer -= dt;
+    if (this.voidOrbTimer <= 0) {
+      this.voidOrbTimer = this.phase === 3 ? 2.2 : this.phase === 2 ? 3.2 : 5.2;
+      this.fireVoidOrb();
     }
 
-    // Coordinated Companion Pet Attacks on Malakor!
+    // Companion Pet Retaliation (assists player rather than auto-winning)
     this.petAttackTimer -= dt;
     if (this.petAttackTimer <= 0) {
-      this.petAttackTimer = this.phase === 3 ? 2.2 : 3.8;
+      this.petAttackTimer = this.phase === 3 ? 3.0 : 4.2;
       this.triggerPetRetaliation();
     }
   }
@@ -2490,33 +5853,57 @@ export class ShadowRocBoss {
     this.scene.burst(this.spr.x, this.spr.y, 0xf97316, 18);
     this.scene.floatText(this.spr.x, this.spr.y - 45, 'ROAAAR! 🦖 PRIMAL SCREECH!', '#f97316', '#7c2d12');
 
-    // Spawn 2 shadow bats or 1 shadow hawk
-    if (Math.random() < 0.6) {
-      const bat1 = new Predator(this.scene, 'bat', 16);
-      const bat2 = new Predator(this.scene, 'bat', 16);
-      this.scene.predators.push(bat1, bat2);
+    // Escalating predator waves across phases (cap simultaneous predators at 6)
+    if (this.scene.predators.length >= 6) return;
+    if (this.phase === 1) {
+      if (Math.random() < 0.55) {
+        this.scene.predators.push(new Predator(this.scene, 'bat', 18), new Predator(this.scene, 'bat', 18));
+      } else {
+        this.scene.predators.push(new Predator(this.scene, 'hawk', 28), new Predator(this.scene, 'bat', 16));
+      }
+    } else if (this.phase === 2) {
+      if (Math.random() < 0.5) {
+        this.scene.predators.push(new Predator(this.scene, 'crow', 22), new Predator(this.scene, 'crow', 22));
+      } else {
+        this.scene.predators.push(new Predator(this.scene, 'cat', 26), new Predator(this.scene, 'hawk', 28));
+      }
     } else {
-      const hawk = new Predator(this.scene, 'hawk', 28);
-      this.scene.predators.push(hawk);
+      if (Math.random() < 0.5) {
+        this.scene.predators.push(new Predator(this.scene, 'wyvern', 40), new Predator(this.scene, 'bat', 18));
+      } else {
+        this.scene.predators.push(
+          new Predator(this.scene, 'snake', 30),
+          new Predator(this.scene, 'bat', 18),
+          new Predator(this.scene, 'bat', 18)
+        );
+      }
     }
   }
 
   fireVoidOrb() {
     const activePets = this.scene.pets.filter((p) => !p.fainted && p.stunTimer <= 0);
     if (activePets.length === 0) return;
+    const orbSpeed = 190 + (this.phase - 1) * 28;
+    const orbHp = this.phase === 3 ? 3 : 2;
     const target = Phaser.Utils.Array.GetRandom(activePets);
     this.scene.burst(this.spr.x, this.spr.y + 20, 0xf97316, 12);
     this.scene.floatText(this.spr.x, this.spr.y - 30, '🌋 MAGMA BOULDER! 🌋', '#f97316', '#431407');
-    const orb = new VoidOrb(this.scene, this.spr.x, this.spr.y + 25, target);
+    const orb = new VoidOrb(this.scene, this.spr.x, this.spr.y + 25, target, orbSpeed, orbHp);
     this.scene.voidOrbs.push(orb);
 
-    if (this.phase === 3 && Math.random() < 0.5) {
+    const extraChance = this.phase === 3 ? 0.85 : this.phase === 2 ? 0.65 : 0;
+    if (Math.random() < extraChance) {
       const remainingPets = this.scene.pets.filter((p) => !p.fainted && p.stunTimer <= 0 && p !== target);
       if (remainingPets.length > 0) {
         const target2 = Phaser.Utils.Array.GetRandom(remainingPets);
-        const orb2 = new VoidOrb(this.scene, this.spr.x - 30, this.spr.y + 25, target2);
+        const orb2 = new VoidOrb(this.scene, this.spr.x - 30, this.spr.y + 25, target2, orbSpeed, orbHp);
         this.scene.voidOrbs.push(orb2);
       }
+    }
+    if (this.phase === 3 && Math.random() < 0.4 && activePets.length >= 3) {
+      const target3 = Phaser.Utils.Array.GetRandom(activePets);
+      const orb3 = new VoidOrb(this.scene, this.spr.x + 30, this.spr.y + 25, target3, orbSpeed + 15, orbHp);
+      this.scene.voidOrbs.push(orb3);
     }
   }
 
@@ -2532,47 +5919,48 @@ export class ShadowRocBoss {
     const px = attacker.img?.x ?? 500;
     const py = attacker.img?.y ?? 600;
 
-    let dmg = 12;
+    let dmg = 7;
     let label = 'Pet Strike!';
     let col = '#fde047';
 
     switch (attacker.key) {
       case 'squirrel':
-        dmg = 16;
-        label = '🌰 Nutty Acorn Sniped! -16';
+        dmg = 9;
+        label = '🌰 Nutty Acorn Sniped! -9';
         col = '#fbbf24';
         break;
       case 'porcupine':
-        dmg = 18;
-        label = '🦔 Bristle Quill Volley! -18';
+        dmg = 10;
+        label = '🦔 Bristle Quill Volley! -10';
         col = '#e5e7eb';
         break;
       case 'ferret':
-        dmg = 24;
-        label = '⚡ Fang Aerial Ambush! -24';
+        dmg = 14;
+        label = '⚡ Fang Aerial Ambush! -14';
         col = '#f43f5e';
         break;
       case 'firefly':
-        dmg = 20;
-        label = '✨ Sparky Chain Lightning! -20';
+        dmg = 12;
+        label = '✨ Sparky Chain Lightning! -12';
         col = '#38bdf8';
         break;
       case 'woodpecker':
-        dmg = 14;
-        label = '🪵 Pip Splinter Peck! -14';
+        dmg = 8;
+        label = '🪵 Pip Splinter Peck! -8';
         col = '#ca8a04';
         break;
       case 'frog':
-        dmg = 15;
-        label = '🐸 Bouncer Canopy Headbutt! -15';
+        dmg = 9;
+        label = '🐸 Bouncer Canopy Headbutt! -9';
         col = '#4ade80';
         break;
       default:
-        dmg = 10;
-        label = `⚔️ ${attacker.name} Companion Rally! -10`;
+        dmg = 6;
+        label = `⚔️ ${attacker.name} Companion Rally! -6`;
         col = '#ffd54f';
         break;
     }
+    dmg = Math.max(3, Math.round(dmg * Math.max(0.4, activePets.length / Math.max(1, this.scene.pets.length))));
 
     // Tracer line or projectile towards boss
     const tracer = this.scene.add.graphics().setDepth(23);
@@ -2607,6 +5995,17 @@ export class ShadowRocBoss {
 
     if (byPlayer) {
       this.scene.floatText(hitX, hitY - 25, `-${dmg}`, '#ffffff', '#ef4444');
+      if (this.phase === 3 && this.swoopState === 'swoop') {
+        this.swoopHits += 1;
+        if (this.swoopHits >= 2) {
+          this.swoopState = 'ascend';
+          this.swoopTimer = 2.0;
+          this.swoopHits = 0;
+          this.scene.burst(this.spr.x, this.spr.y, 0xfde047, 20);
+          this.scene.floatText(this.spr.x, this.spr.y - 45, '💥 SWOOP INTERRUPTED!', '#fde047', '#7c2d12');
+          this.scene.dropCoin(this.spr.x, this.spr.y + 10, 45, 'drop_seed_ruby');
+        }
+      }
     }
 
     if (this.hp <= 0) {
@@ -2684,25 +6083,63 @@ export class Pet {
   turnFromDir = 1;
   turnToDir = 1;
   fainted = false;
+  hp = 100;
+  maxHp = 100;
+  hpBar?: Phaser.GameObjects.Graphics;
+
+  // Butterfly (Flutter) state
+  butterflyState: 'fly' | 'perched_flower' | 'tumble' | 'shakeOff' = 'fly';
+  targetFlower: { x: number; y: number; color?: number } | null = null;
+  flowerTimer = 0;
+  pollenTimer = 0;
+  flightTime = 4.0;
+  seekingFlower = false;
+  facingLeft = false;
+
+  // Knockdown & solid collision bump state
+  tumbleVx = 0;
+  tumbleVy = 0;
+  tumbleTime = 0;
+  shakeOffTimer = 0;
+  knockdownCooldown = 0;
+
+  knockdown(srcX: number, srcY: number) {
+    if (this.fainted || this.knockdownCooldown > 0) return;
+    if (this.key === 'butterfly') {
+      this.butterflyState = 'tumble';
+      const dx = this.img.x - srcX;
+      const sign = dx >= 0 ? 1 : -1;
+      this.tumbleVx = sign * (40 + Math.random() * 25);
+      this.tumbleVy = 60; // downward knock
+      this.tumbleTime = 0;
+      this.knockdownCooldown = 3.6;
+      this.scene.burst(this.img.x, this.img.y, 0xfde047, 4);
+      playEntityBonkSound();
+    }
+  }
 
   constructor(private scene: AviaryScene, key: string) {
     this.key = key;
     this.name = PETS.find((p) => p.key === key)?.name ?? key;
+    this.maxHp = ['porcupine', 'hound', 'mole', 'badger', 'turtle'].includes(key) ? 140 : 100;
+    this.hp = this.maxHp;
     this.timer = 5 + Math.random() * 5;
     switch (key) {
       case 'hedgehog':
-        this.img = scene.add.image(300, 618, 'pet_hedgehog').setOrigin(0.5, 1).setScale(0.8).setDepth(11);
+        this.img = scene.add.image(300, 618, 'pet_hedgehog').setOrigin(0.5, 1).setScale(1.22).setDepth(11);
         break;
       case 'badger':
         this.img = scene.add.image(380, 618, 'pet_badger').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
-        this.timer = 35;
+        this.timer = 2.0;
+        (this as any).badgerState = 'roam';
+        (this as any).badgerPhaseT = 0;
         break;
       case 'porcupine':
         this.img = scene.add.image(520, 616, 'pet_porcupine').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
         break;
       case 'mama':
       case 'quail': {
-        // Mama Dove: An active flying bird companion!
+        // Mama Dove: An active flying bird companion with Prego-style pregnancy belly!
         const startX = Phaser.Math.Between(180, 500);
         const startY = Phaser.Math.Between(160, 320);
         this.flyer = makeFlyer(scene, 'mama', startX, startY, 11, 2);
@@ -2713,33 +6150,86 @@ export class Pet {
         this.wy = startY;
         this.mamaState = 'fly';
         this.timer = 18;
+        (this as any).mamaPregnancy = 0;
+        this.ensureMamaHomeNest();
         break;
       }
       case 'woodpecker': {
-        // Pip hitches to the ancient oak tree trunk (TX_L = 160)!
-        const trunkX = 186;
-        const trunkY = 385;
-        this.img = scene.add.image(trunkX, trunkY, 'pet_woodpecker').setScale(0.85).setDepth(11);
-        this.img.setFlipX(true); // Facing trunk bark to excavate home
-        this.img.setRotation(-0.1); // Clinging vertically
+        // Pip chooses a random location on the tree in each game to excavate his tree house!
+        const trees = this.scene.currentLayout?.trees;
+        const chosenTree: TreeDef =
+          trees && trees.length > 0
+            ? (Phaser.Utils.Array.GetRandom(trees) as TreeDef)
+            : { id: 'default_oak', name: 'Oak', style: 'oak', trunkX: 160, trunkY: 622, topY: 180, scale: 1.0, branches: [] };
+        this.pipTree = chosenTree;
+
+        // Choose random trunk elevation (avoid ground roots and top foliage)
+        const minY = Math.max(260, (chosenTree.topY ?? 180) + 60);
+        const maxY = Math.min(540, (chosenTree.trunkY ?? 622) - 80);
+        const chosenY = Phaser.Math.Between(minY, maxY);
+
+        // Randomly pick left or right bark flank
+        let side: 'left' | 'right' = Math.random() < 0.5 ? 'left' : 'right';
+
+        // Boundary guard: ensure Pip stays well within screen viewport
+        const leftEdgeX = getTrunkEdgeAtY(chosenTree, chosenY, 'left');
+        const rightEdgeX = getTrunkEdgeAtY(chosenTree, chosenY, 'right');
+        if (leftEdgeX - 20 < 40) {
+          side = 'right';
+        } else if (rightEdgeX + 20 > W - 40) {
+          side = 'left';
+        }
+        this.pipSide = side;
+
+        if (side === 'right') {
+          const edgeX = rightEdgeX;
+          this.pipStartX = edgeX + 16;
+          this.pipStartY = chosenY;
+          this.pipCavityX = edgeX - 6;
+          this.pipCavityY = chosenY - 27; // Exactly aligned with Pip's beak tip!
+          this.pipFacingLeft = true;
+        } else {
+          const edgeX = leftEdgeX;
+          this.pipStartX = edgeX - 16;
+          this.pipStartY = chosenY;
+          this.pipCavityX = edgeX + 6;
+          this.pipCavityY = chosenY - 27; // Exactly aligned with Pip's beak tip!
+          this.pipFacingLeft = false;
+        }
+
+        this.img = scene.add
+          .image(this.pipStartX, this.pipStartY, 'pet_woodpecker')
+          .setScale(0.85)
+          .setDepth(11);
+        this.img.setFlipX(this.pipFacingLeft); // Facing inward toward trunk bark
+        this.img.setRotation(this.pipFacingLeft ? -0.12 : 0.12); // Clinging vertically
         this.timer = 3.5;
         break;
       }
       case 'butterfly':
-        this.img = scene.add.image(200, 220, 'pet_butterfly').setScale(0.9).setDepth(11);
-        this.wy = 220;
+        this.img = scene.add.image(260, 220, 'pet_butterfly').setScale(0.9).setDepth(11);
+        this.tx = Phaser.Math.Between(160, W - 160);
+        this.wy = Phaser.Math.Between(140, 340);
+        this.butterflyState = 'fly';
+        this.flightTime = Phaser.Math.FloatBetween(2.5, 4.5);
+        this.facingLeft = false;
         break;
       case 'magpie':
-        this.img = scene.add.image(100, 180, 'pet_magpie').setScale(0.85).setDepth(11);
-        this.wy = 180;
-        this.timer = 22;
+        this.img = scene.add.image(Phaser.Math.Between(180, W - 180), 616, 'pet_magpie').setOrigin(0.5, 1).setScale(0.85).setDepth(12);
+        this.baseY = 616;
+        this.tx = Phaser.Math.Between(180, W - 180);
+        this.wy = 616;
+        (this as any).magpieState = 'run';
+        this.timer = 2.8;
         break;
       case 'snail':
-        this.img = scene.add.image(620, 480, 'pet_snail').setScale(0.85).setDepth(11);
+        this.img = scene.add.image(420, 616, 'pet_snail').setOrigin(0.5, 1).setScale(0.95).setDepth(11);
+        this.baseY = 616;
+        this.dir = 1;
         break;
       case 'mole':
         this.img = scene.add.image(660, 620, 'pet_mole').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
-        this.timer = 18;
+        this.timer = 4;
         break;
       case 'hound':
         this.img = scene.add.image(420, 616, 'pet_hound').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
@@ -2764,26 +6254,52 @@ export class Pet {
         this.img = scene.add.image(600, 616, 'pet_ferret').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
         break;
       case 'squirrel':
-        this.img = scene.add.image(790, 612, 'pet_squirrel').setOrigin(0.5, 1).setScale(0.8).setDepth(11);
+        this.img = scene.add.image(790, 612, 'pet_squirrel').setOrigin(0.5, 1).setScale(1.24).setDepth(11);
         this.timer = 1.5;
         break;
       case 'hen':
         this.img = scene.add.image(450, 622, 'pet_hen').setOrigin(0.5, 1).setScale(0.9).setDepth(11);
-        this.timer = scene.sandbox ? 42 : 25;
+        this.timer = 4.0;
         break;
       case 'phoenix_chick':
-        this.img = scene.add.image(350, 616, 'pet_phoenix_chick').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
+        this.img = scene.add.image(350, 260, 'pet_phoenix_chick').setOrigin(0.5, 0.5).setScale(0.9).setDepth(12);
+        this.baseY = 260;
+        this.wy = 260;
+        this.tx = 640;
+        this.timer = 0;
         break;
-      case 'chameleon':
-        this.img = scene.add.image(750, 480, 'pet_chameleon').setScale(0.85).setDepth(11);
+      case 'chameleon': {
+        this.img = scene.add.image(660, 620, 'pet_chameleon').setOrigin(0.5, 1).setScale(0.9).setDepth(12);
+        this.baseY = 620;
+        this.tx = Phaser.Math.Between(240, 960);
+        this.timer = 0.5;
+        this.img.setInteractive(
+          new Phaser.Geom.Rectangle(-35, -60, 100, 90),
+          Phaser.Geom.Rectangle.Contains
+        );
+        if (this.img.input) this.img.input.cursor = 'pointer';
+        this.img.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+          pointer.event?.stopPropagation?.();
+          (this.scene as any).openEchoMorphPicker?.(this);
+        });
         break;
+      }
       case 'robin':
-        this.img = scene.add.image(Phaser.Math.Between(220, 720), 618, 'pet_robin').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
-        this.timer = 18;
+        this.img = scene.add.image(Phaser.Math.Between(280, 860), 240, 'pet_robin').setOrigin(0.5, 1).setScale(0.85).setDepth(12);
+        this.tx = Phaser.Math.Between(240, 920);
+        this.wy = Phaser.Math.Between(200, 380);
+        (this as any).robinState = 'fly';
+        this.timer = 3.5;
         break;
       case 'otter':
-        this.img = scene.add.image(Phaser.Math.Between(200, 680), 620, 'pet_otter').setOrigin(0.5, 1).setScale(0.85).setDepth(11);
-        this.timer = 24;
+        this.img = scene.add.image(Phaser.Math.Between(260, 920), 230, 'pet_otter').setOrigin(0.5, 0.5).setScale(0.9).setDepth(12);
+        this.tx = Phaser.Math.Between(200, W - 200);
+        this.wy = 220;
+        this.timer = 0;
+        (this as any).pelicanState = 'patrol';
+        (this as any).pelicanPhaseT = 0;
+        (this as any).pelicanSheltered = [] as Bird[];
+        (this as any).pelicanSucking = [] as Bird[];
         break;
       case 'cricket':
         this.img = scene.add.image(Phaser.Math.Between(300, 650), 620, 'pet_cricket').setOrigin(0.5, 1).setScale(0.8).setDepth(11);
@@ -2795,15 +6311,65 @@ export class Pet {
         this.timer = 0.5;
         break;
       default: {
-        const sp = scene.spots[5];
-        this.flyer = makeFlyer(scene, 'nightingale', sp.x, sp.y - 34, 11);
+        // Attach Mother Koala & Baby Joey anywhere along the TRUNK of the tree (never branches)!
+        const trees = scene.currentLayout?.trees ?? [];
+        const candidates: { x: number; y: number; angle: number }[] = [];
+        const treeList =
+          trees.length > 0
+            ? trees
+            : [{ trunkX: 600, topY: 180, trunkY: 622 } as TreeDef];
+
+        for (const tr of treeList) {
+          const tx = tr.trunkX ?? 600;
+          const minY = Math.max(235, (tr.topY ?? 180) + 50);
+          const maxY = Math.min(545, (tr.trunkY ?? 622) - 70);
+          for (let i = 0; i < 18; i++) {
+            const angle = Phaser.Math.FloatBetween(-0.85, 0.85); // anywhere across left, front, or right of the trunk!
+            const cy = Phaser.Math.Between(minY, maxY);
+            const cx = Phaser.Math.Clamp(tx + Math.sin(angle) * 34, 90, W - 90);
+            candidates.push({ x: cx, y: cy, angle });
+          }
+        }
+
+        const freeCandidates = candidates.filter((c) =>
+          !scene.pets.some((op) => {
+            const ox = op.img ? op.img.x : (op.flyer?.spr.x ?? 0);
+            const oy = op.img ? op.img.y : (op.flyer?.spr.y ?? 0);
+            return Math.hypot(ox - c.x, oy - c.y) < 65;
+          })
+        );
+        const pick =
+          freeCandidates.length > 0
+            ? Phaser.Utils.Array.GetRandom(freeCandidates)
+            : Phaser.Utils.Array.GetRandom(candidates);
+
+        this.flyer = makeFlyer(scene, 'nightingale', pick.x, pick.y, 12);
         this.flyer.spr.setScale(0.85);
         this.flyer.wing.rotation = 0.15;
         this.img = this.flyer.body;
-        this.timer = 20;
+        this.tx = pick.x;
+        this.wy = pick.y;
+        (this as any).koalaTrunkAngle = pick.angle;
+        (this as any).koalaTrunkSide = pick.angle >= 0 ? 1 : -1;
+        (this as any).koalaTargetY = pick.y;
+        (this as any).koalaAttached = true;
+        (this as any).koalaBabyState = 'awake';
+        (this as any).koalaPhaseDur = 3.5;
+        (this as any).koalaPhaseT = 3.5;
+        this.timer = 3.5;
       }
     }
-    this.tx = this.img.x;
+    if (
+      key !== 'butterfly' &&
+      key !== 'magpie' &&
+      key !== 'robin' &&
+      key !== 'otter' &&
+      key !== 'nightingale' &&
+      key !== 'mama' &&
+      key !== 'quail'
+    ) {
+      this.tx = this.img.x;
+    }
     this.baseY = this.img.y;
     this.baseScaleX = this.img.scaleX;
     this.baseScaleY = this.img.scaleY;
@@ -2828,15 +6394,30 @@ export class Pet {
         frog: '🐸 RIBBIT! 💧',
         snail: '🐌 SLIME! 🌟',
         butterfly: '🦋 FLUTTER! 🌸',
-        magpie: '🪶 CAW! 💎',
+        magpie: '🐵🥷 DATTEBAYO! 💨',
         owl: '🦉 HOOT! 🌙',
         robin: '🐦 TWEET! 🫐',
         otter: '🦦 SQUEAK! 🫧',
+        woodpecker: '🪵 DRUM! *chisel chisel* 🏡',
         cricket: '🦗 CHIRP! 🎵',
         dragonfly: '⚡ BZZT! 💨',
+        mama: '🕊️ COO! 🥚',
+        nightingale: '🐨🎵 LULLABY! 💤',
       };
       const soundText = petSounds[this.key] ?? '❤️ FRIEND! ✨';
       this.scene.floatText(this.img.x, this.img.y - 30, soundText, '#fef08a', '#451a03');
+
+      // Clicking Pip helps him chisel his tree house faster!
+      if (this.key === 'woodpecker') {
+        this.pipBuildTime = Math.min(this.pipBuildDuration, this.pipBuildTime + 4.5);
+        this.pipCavityProgress = Math.min(100, (this.pipBuildTime / this.pipBuildDuration) * 100);
+        this.pipIsPecking = true;
+        this.pipPeckCycleT = 3.0;
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 10);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0x8a5528, 5);
+        this.drawPipCavity();
+      }
+
       this.scene.tweens.add({
         targets: this.img,
         scaleY: this.baseScaleY * 1.25,
@@ -2851,26 +6432,71 @@ export class Pet {
 
   shadow?: Phaser.GameObjects.Image;
   mamaSpot?: Spot;
-  mamaState: 'fly' | 'perch' | 'layEgg' = 'fly';
+  mamaHomeNest?: Spot;
+  mamaState: 'fly' | 'toPerch' | 'perch' | 'layEgg' | 'warmEgg' = 'fly';
   mamaRestT = 0;
   mamaPoopT = 35 + Math.random() * 25;
   phase = Math.random() * Math.PI * 2;
 
-  private pipSpots = [
-    { x: 186, y: 340 },
-    { x: 186, y: 385 }, // Cavity site!
-    { x: 186, y: 435 },
-    { x: 186, y: 485 },
-  ];
-  private pipIdx = 1;
-  private pipHopT = 4.0;
-  private pipBuildTime = 0; // 5-minute (300s) build timer!
-  private pipCavityProgress = 0;
-  private pipCavityFinished = false;
+  private ensureMamaHomeNest(): Spot {
+    if (this.mamaHomeNest && this.scene.spots.includes(this.mamaHomeNest)) {
+      return this.mamaHomeNest;
+    }
+    // Pick a nice branch spot on a tree (away from existing nests) for Mama Dove's exclusive nest!
+    const trees = this.scene.currentLayout?.trees ?? [];
+    const candidates: { x: number; y: number }[] = [];
+    for (const tr of trees) {
+      for (const br of tr.branches ?? []) {
+        const pt = evaluateBranchPoint(br, 0.58, tr.branches);
+        candidates.push({ x: Phaser.Math.Clamp(pt.x, 120, W - 120), y: Phaser.Math.Clamp(pt.y, 175, 430) });
+      }
+    }
+    const free = candidates.filter((c) =>
+      this.scene.spots.every((s) => Math.hypot(s.x - c.x, s.y - c.y) > 54)
+    );
+    const pick =
+      free.length > 0
+        ? Phaser.Utils.Array.GetRandom(free)
+        : candidates.length > 0
+          ? Phaser.Utils.Array.GetRandom(candidates)
+          : { x: Phaser.Math.Between(240, W - 240), y: Phaser.Math.Between(210, 340) };
+
+    const nestSpot: Spot = {
+      x: pick.x,
+      y: pick.y,
+      nest: true,
+      nestStage: 6,
+      eggT: 0,
+      mamaExclusive: true,
+    };
+    this.scene.spots.push(nestSpot);
+    this.mamaHomeNest = nestSpot;
+    return nestSpot;
+  }
+
+  // Pip the Woodpecker properties
+  pipTree?: TreeDef;
+  pipSide: 'left' | 'right' = 'right';
+  pipFacingLeft: boolean = true;
+  pipCavityX = 160;
+  pipCavityY = 385;
+  pipStartX = 186;
+  pipStartY = 385;
+  pipPeckCycleT = 2.5;
+  pipIsPecking = true;
+  pipBuildTime = 0;
+  pipBuildDuration = 300; // Exactly 5 minutes (300 seconds) from start to finish!
+  pipCavityProgress = 0;
+  pipCavityFinished = false;
+  private pipMilestones = new Set<number>();
+  private pipChickGiftTimer = 18;
   private pipCavityGfx?: Phaser.GameObjects.Graphics;
   private pipServicedBirds = new Map<Bird, number>();
 
   destroy() {
+    if ((this as any).decoyEggActive) {
+      (this.scene as any).activeDecoyEgg = undefined;
+    }
     this.img?.destroy();
     this.pipCavityGfx?.destroy();
     this.flyer?.spr?.destroy();
@@ -2879,9 +6505,45 @@ export class Pet {
       this.mamaSpot.bird = undefined;
       this.mamaSpot = undefined;
     }
+    if (this.mamaHomeNest) {
+      this.mamaHomeNest.egg?.destroy();
+      this.mamaHomeNest.egg = undefined;
+      this.scene.spots = this.scene.spots.filter((s) => s !== this.mamaHomeNest);
+      this.mamaHomeNest = undefined;
+    }
+  }
+
+  syncHpBar() {
+    const ws = getWorldAndStage(this.scene.level);
+    if (ws.worldId !== 5) {
+      if (this.hpBar) this.hpBar.setVisible(false);
+      return;
+    }
+    if (!this.hpBar) {
+      this.hpBar = this.scene.add.graphics().setDepth(26);
+    }
+    this.hpBar.setVisible(true);
+    this.hpBar.clear();
+    const px = this.img?.x ?? (this.flyer?.spr.x ?? 500);
+    const py = this.flyer ? this.flyer.spr.y - 38 : (this.img?.y ?? 618) - 56;
+    const bw = 42;
+    const bh = 6;
+    const bx = px - bw / 2;
+    const by = py;
+    const frac = Phaser.Math.Clamp(this.hp / Math.max(1, this.maxHp), 0, 1);
+
+    this.hpBar.fillStyle(0x0f172a, 0.85);
+    this.hpBar.fillRoundedRect(bx - 1, by - 1, bw + 2, bh + 2, 2);
+    if (frac > 0) {
+      const col = frac > 0.5 ? 0x22c55e : frac > 0.25 ? 0xfbbf24 : 0xef4444;
+      this.hpBar.fillStyle(col, 1);
+      this.hpBar.fillRect(bx, by, Math.max(2, bw * frac), bh);
+    }
   }
 
   update(dt: number, t: number) {
+    this.knockdownCooldown = Math.max(0, this.knockdownCooldown - dt);
+    this.syncHpBar();
     if (this.fainted || this.stunTimer > 0) {
       if (this.fainted) {
         if (Math.random() < 0.08) {
@@ -2895,7 +6557,27 @@ export class Pet {
       }
       return;
     }
-    switch (this.key) {
+    if (this.key === 'chameleon' && this.flyer) {
+      this.img.setPosition(this.flyer.spr.x, this.flyer.spr.y);
+    }
+    if ((this.key === 'mama' || this.key === 'swan') && getWorldAndStage(this.scene.level).worldId === 5) {
+      const anySelf = this as any;
+      anySelf.w5HealTimer = (anySelf.w5HealTimer ?? 4.0) - dt;
+      if (anySelf.w5HealTimer <= 0) {
+        anySelf.w5HealTimer = 6.5;
+        const hurt = this.scene.pets
+          .filter((p) => !p.fainted && p.hp < p.maxHp)
+          .sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
+        if (hurt) {
+          this.scene.healCompanionPet(hurt, 18);
+          const hx = this.img?.x ?? (this.flyer?.spr.x ?? 500);
+          const hy = this.img?.y ?? (this.flyer?.spr.y ?? 200);
+          this.scene.floatText(hx, hy - 28, '🎵 Healing Song!', '#a7f3d0', '#064e3b');
+        }
+      }
+    }
+    const activeKey = (this as any).morphedKey ?? this.key;
+    switch (activeKey) {
       case 'hedgehog': return this.updateHedgehog(dt, t);
       case 'badger': return this.updateBadger(dt, t);
       case 'porcupine': return this.updatePorcupine(dt, t);
@@ -2996,41 +6678,137 @@ export class Pet {
   }
 
   private updateBadger(dt: number, t: number) {
-    if (this.walk(this.tx, 38, dt, t)) {
-      this.tx = Phaser.Math.Between(100, W - 100);
-      this.pause = 1.5;
+    const anySelf = this as any;
+    const state: 'roam' | 'sniff' | 'dig_in' | 'burrowed' | 'pop_up' = anySelf.badgerState ?? 'roam';
+
+    if (state === 'roam') {
+      this.timer -= dt;
+      const arrived = this.walk(this.tx, 68, dt, t);
+      if (arrived) {
+        if (this.timer <= 0) {
+          anySelf.badgerState = 'sniff';
+          anySelf.badgerPhaseT = 0.9;
+        } else {
+          this.tx = Phaser.Math.Between(120, W - 120);
+          this.pause = 0.6;
+        }
+      } else if (this.timer <= 0) {
+        anySelf.badgerState = 'sniff';
+        anySelf.badgerPhaseT = 0.85;
+      }
+      return;
     }
-    this.timer -= dt;
-    if (this.timer <= 3.0 && Math.random() < 0.2) {
-      this.scene.burst(this.img.x + (this.img.flipX ? 15 : -15), this.img.y - 5, 0x78350f, 2);
+
+    anySelf.badgerPhaseT = (anySelf.badgerPhaseT ?? 0) - dt;
+
+    if (state === 'sniff') {
+      if (anySelf.badgerPhaseT <= 0) {
+        anySelf.badgerState = 'dig_in';
+        anySelf.badgerPhaseT = 0.55;
+        this.scene.burst(this.img.x, this.img.y - 4, 0x78350f, 8);
+      }
+      return;
     }
-    if (this.timer <= 0) {
-      this.timer = 45;
-      this.scene.burst(this.img.x, this.img.y - 10, 0x8d6e63, 14);
-      this.scene.dropCoin(this.img.x, this.img.y - 20, 20, 'truffle');
-      this.scene.floatText(this.img.x, this.img.y - 35, '🪶 Truffle Unearthed! +20', '#fbbf24', '#29180f');
+
+    if (state === 'dig_in') {
+      if (Math.random() < 0.35) {
+        this.scene.burst(this.img.x + (this.img.flipX ? 14 : -14), this.img.y - 6, 0x78350f, 2);
+      }
+      if (anySelf.badgerPhaseT <= 0) {
+        anySelf.badgerState = 'burrowed';
+        anySelf.badgerPhaseT = 1.9;
+      }
+      return;
+    }
+
+    if (state === 'burrowed') {
+      if (Math.random() < 0.45) {
+        this.scene.burst(this.img.x + Phaser.Math.Between(-16, 16), this.img.y - 8, 0x5c3a21, 3);
+      }
+      if (anySelf.badgerPhaseT <= 0) {
+        anySelf.badgerState = 'pop_up';
+        anySelf.badgerPhaseT = 0.55;
+        this.scene.burst(this.img.x, this.img.y - 10, 0x8d6e63, 16);
+
+        // Unearth a buried treasure!
+        const roll = Math.random();
+        if (roll < 0.15) {
+          this.scene.dropCoin(this.img.x, this.img.y - 28, 75, 'drop_seed_ruby');
+          this.scene.floatText(this.img.x, this.img.y - 46, '💎 Buried Gem! +75', '#fb7185', '#4c0519');
+        } else if (roll < 0.40) {
+          this.scene.dropCoin(this.img.x, this.img.y - 28, 45, 'coin_gold');
+          this.scene.floatText(this.img.x, this.img.y - 46, '✨ Golden Truffle! +45', '#fde047', '#422006');
+        } else {
+          this.scene.dropCoin(this.img.x, this.img.y - 28, 20, 'truffle');
+          this.scene.floatText(this.img.x, this.img.y - 46, '🍄 Truffle Unearthed! +20', '#fbbf24', '#29180f');
+        }
+      }
+      return;
+    }
+
+    // pop_up
+    if (anySelf.badgerPhaseT <= 0) {
+      anySelf.badgerState = 'roam';
+      this.timer = 14 + Math.random() * 6;
+      this.tx = Phaser.Math.Between(120, W - 120);
     }
   }
 
   private updatePorcupine(dt: number, t: number) {
-    this.walk(this.tx, 30, dt, t);
-    if (Math.abs(this.img.x - this.tx) < 10) this.tx = Phaser.Math.Between(80, W - 80);
+    const anySelf = this as any;
+    anySelf.porcupineStabCd = Math.max(0, (anySelf.porcupineStabCd ?? 0) - dt);
+    anySelf.porcupineVolleyCd = Math.max(0, (anySelf.porcupineVolleyCd ?? 0) - dt);
+    anySelf.porcupineBristleT = Math.max(0, (anySelf.porcupineBristleT ?? 0) - dt);
+
     const p = this.scene.nearestPredator(this.img.x, this.img.y);
-    if (p && !(p.kind === 'vulture' && p.vultureState === 'dormant') && Phaser.Math.Distance.Between(this.img.x, this.img.y, p.spr.x, p.spr.y) < 65) {
-      p.hit(4, this.img.x, this.img.y);
-      this.scene.burst(p.spr.x, p.spr.y, 0xe5e7eb, 8);
-      this.scene.floatText(p.spr.x, p.spr.y - 20, 'QUILL STAB! -4', '#ffffff', '#b91c1c');
+    const validPred = p && !p.dying && !(p.kind === 'vulture' && p.vultureState === 'dormant');
+    const dist = validPred ? Phaser.Math.Distance.Between(this.img.x, this.img.y, p.spr.x, p.spr.y) : Infinity;
+
+    const lowThreat = validPred && p.spr.y > 430 && Math.abs(p.spr.x - this.img.x) < 260;
+    const highTarget = validPred && !lowThreat && dist >= 70 && dist < 560;
+
+    if (lowThreat && p) {
+      anySelf.porcupineAimDir = undefined;
+      this.tx = Phaser.Math.Clamp(p.spr.x, 70, W - 70);
+      this.walk(this.tx, 58, dt, t);
+    } else if (highTarget && p) {
+      // Turn his BACK/rump toward the aerial/tree predator so his quills aim right at it!
+      const faceAwayDir = p.spr.x >= this.img.x ? -1 : 1;
+      anySelf.porcupineAimDir = faceAwayDir;
+      this.img.setFlipX(faceAwayDir < 0);
+      if (anySelf.porcupineVolleyCd <= 0) {
+        anySelf.porcupineVolleyCd = 2.6;
+        anySelf.porcupineBristleT = 0.9;
+        // Launch quills directly from his raised spiky back/rump
+        const backOffsetX = p.spr.x >= this.img.x ? 10 : -10;
+        this.scene.launchQuillVolley(this.img.x + backOffsetX, this.img.y - 34, p);
+      }
+    } else {
+      anySelf.porcupineAimDir = undefined;
+      this.walk(this.tx, 34, dt, t);
+      if (Math.abs(this.img.x - this.tx) < 10) this.tx = Phaser.Math.Between(80, W - 80);
+    }
+
+    if (validPred && anySelf.porcupineStabCd <= 0 && dist < 70) {
+      anySelf.porcupineStabCd = 0.55;
+      anySelf.porcupineBristleT = 1.1;
+      p.hit(6, this.img.x, this.img.y);
+      this.scene.burst(p.spr.x, p.spr.y, 0xfef3c7, 10);
+      this.scene.floatText(p.spr.x, p.spr.y - 24, 'QUILL STAB! -6', '#ffffff', '#b91c1c');
     }
   }
 
   private updateMama(dt: number, t: number) {
     const f = this.flyer;
     if (!f) return;
+    const anySelf = this as any;
 
-    // 1. Egg laying timer (every ~20s)
+    // 1. Egg laying / pregnancy timer (every ~18-20s like Prego in Insaniquarium)
     this.timer -= dt;
+    const targetPreg = this.mamaState === 'layEgg' ? 1.0 : Phaser.Math.Clamp(1 - this.timer / 20, 0, 1);
+    anySelf.mamaPregnancy = Phaser.Math.Linear(anySelf.mamaPregnancy ?? 0, targetPreg, Math.min(1, dt * 5));
 
-    // 2. Periodic natural bird droppings ("fly and shit")
+    // 2. Periodic natural bird droppings
     this.mamaPoopT -= dt;
     if (this.mamaPoopT <= 0) {
       this.mamaPoopT = 40 + Math.random() * 30;
@@ -3049,7 +6827,6 @@ export class Pet {
 
     switch (this.mamaState) {
       case 'fly': {
-        // Natural wing flapping
         f.wing.rotation = Math.sin(t * 0.034 + this.phase) * 0.82;
 
         const dx = this.tx - f.spr.x;
@@ -3072,9 +6849,8 @@ export class Pet {
           const curDir = this.turnProgress < 0.5 ? this.turnFromDir : this.turnToDir;
           const isTurningFront = turnSine > 0.62;
 
-          const targetMamaTex = isTurningFront && this.scene.textures.exists('bird_mama_2_turn')
-            ? 'bird_mama_2_turn'
-            : 'bird_mama_2';
+          const targetMamaTex =
+            isTurningFront && this.scene.textures.exists('bird_mama_2_turn') ? 'bird_mama_2_turn' : 'bird_mama_2';
           if (f.body.texture.key !== targetMamaTex) {
             f.body.setTexture(targetMamaTex);
           }
@@ -3093,14 +6869,14 @@ export class Pet {
           const bankRoll = -turnSine * 0.22 * this.turnToDir;
           f.spr.rotation = Phaser.Math.Linear(f.spr.rotation, (dy / dist) * 0.25 * this.dir + bankRoll, 0.15);
         } else {
-          // Reached sky waypoint
           f.spr.rotation = 0;
 
-          // In World 5 Pure Boss Arena: Mama Dove rallies companions and drops ruby gems instead of hatching chicks!
+          // In World 5 Pure Boss Arena: Mama Dove rallies companions and drops ruby gems!
           const isWorld5 = !!this.scene.shadowRocBoss || getWorldAndStage(this.scene.level).worldId === 5;
           if (isWorld5) {
             if (this.timer <= 0) {
               this.timer = 15;
+              anySelf.mamaPregnancy = 0;
               this.scene.burst(f.spr.x, f.spr.y - 14, 0xfde047, 14);
               this.scene.dropCoin(f.spr.x, f.spr.y, 50, 'drop_seed_ruby');
               this.scene.floatText(f.spr.x, f.spr.y - 30, '💎 Mama Rally Ruby! +50', '#ef4444', '#450a0a');
@@ -3108,34 +6884,26 @@ export class Pet {
             break;
           }
 
-          // Check if ready to lay an egg in a completed nest!
+          // Check if ready to lay an egg in Mama Dove's exclusive nest!
           if (this.timer <= 0) {
-            const nest = this.scene.spots.find((s) => s.nest && (s.nestStage ?? 0) >= 6 && !s.egg && !s.bird);
-            if (nest) {
+            const nest = this.ensureMamaHomeNest();
+            if (!nest.egg) {
               this.mamaSpot = nest;
-              nest.bird = { dead: false } as any; // reserve temporarily
+              nest.bird = { dead: false } as any; // reserve for Mama Dove
               this.mamaState = 'layEgg';
               this.tx = nest.x;
               this.wy = nest.y - 12;
               break;
-            } else if (this.timer < -8 || this.scene.sandbox) {
-              // If no completed nest available after waiting (or in sandbox farm), hatch a chick mid-air!
-              this.timer = this.scene.sandbox ? 32 : 20;
-              this.scene.burst(f.spr.x, f.spr.y - 14, 0xffd54f, 12);
-              const b = new Bird(this.scene, f.spr.x, f.spr.y - 25, 0, false, false, 'sparrow', false);
-              b.isMamaSpawn = true;
-              this.scene.birds.push(b);
-              this.scene.floatText(f.spr.x, f.spr.y - 35, '🥚 Free Songbird Farm Chick!', '#ffd54f', '#422817');
             }
           }
 
-          // 25% chance to perch on an empty branch spot to rest and preen for a few seconds
+          // 25% chance to fly to an empty branch spot to rest and preen
           if (Math.random() < 0.25) {
-            const emptyBranch = this.scene.spots.find((s) => !s.bird && !s.reserved && !(s.nest && s.egg));
+            const emptyBranch = this.scene.spots.find((s) => !s.bird && !s.reserved && !s.mamaExclusive && !(s.nest && s.egg));
             if (emptyBranch) {
               this.mamaSpot = emptyBranch;
-              emptyBranch.bird = { dead: false } as any; // occupy temporarily
-              this.mamaState = 'perch';
+              emptyBranch.bird = { dead: false } as any;
+              this.mamaState = 'toPerch';
               this.mamaRestT = 4.0 + Math.random() * 4.0;
               this.tx = emptyBranch.x;
               this.wy = emptyBranch.y - (emptyBranch.nest ? 12 : 6);
@@ -3143,28 +6911,49 @@ export class Pet {
             }
           }
 
-          // Pick next wander destination in the sky
           this.tx = Phaser.Math.Between(100, W - 100);
           this.wy = Phaser.Math.Between(130, 460);
         }
         break;
       }
 
+      case 'toPerch': {
+        f.wing.rotation = Math.sin(t * 0.034 + this.phase) * 0.82;
+        const dx = this.tx - f.spr.x;
+        const dy = this.wy - f.spr.y;
+        const dist = Math.hypot(dx, dy);
+
+        if (dist > 8) {
+          this.dir = dx >= 0 ? 1 : -1;
+          f.flip.scaleX = this.dir;
+          f.spr.x += (dx / dist) * 130 * dt;
+          f.spr.y += (dy / dist) * 130 * dt;
+          f.spr.rotation = Phaser.Math.Linear(f.spr.rotation, (dy / dist) * 0.25 * this.dir, 0.15);
+        } else {
+          f.spr.x = this.tx;
+          f.spr.y = this.wy;
+          f.spr.rotation = 0;
+          this.mamaState = 'perch';
+        }
+        break;
+      }
+
       case 'perch': {
-        // Resting on branch: wing folded back neatly
+        if (this.mamaSpot) {
+          f.spr.x = this.mamaSpot.x;
+          f.spr.y = this.mamaSpot.y - (this.mamaSpot.nest ? 12 : 6);
+        }
         f.wing.rotation = -0.05 + Math.sin(t * 0.004) * 0.03;
         f.spr.rotation = 0;
         this.mamaRestT -= dt;
 
-        // Occasional preening / tail twitch
         if (Math.sin(t * 0.012) > 0.94) {
           f.flip.y = -2;
         } else {
           f.flip.y = 0;
         }
 
-        if (this.mamaRestT <= 0) {
-          // Release perch spot so others can use it and take flight!
+        if (this.mamaRestT <= 0 || this.timer <= 0) {
           if (this.mamaSpot) {
             this.mamaSpot.bird = undefined;
             this.mamaSpot = undefined;
@@ -3178,37 +6967,55 @@ export class Pet {
       }
 
       case 'layEgg': {
-        // Fly directly down to nest cup
         f.wing.rotation = Math.sin(t * 0.034 + this.phase) * 0.82;
         const dx = this.tx - f.spr.x;
         const dy = this.wy - f.spr.y;
         const dist = Math.hypot(dx, dy);
 
         if (dist > 6) {
-          f.flip.scaleX = dx >= 0 ? 1 : -1;
+          this.dir = dx >= 0 ? 1 : -1;
+          f.flip.scaleX = this.dir;
           f.spr.x += (dx / dist) * 140 * dt;
           f.spr.y += (dy / dist) * 140 * dt;
         } else {
-          // Settled in nest! Lay egg!
-          const nest = this.mamaSpot;
+          const nest = this.mamaSpot ?? this.ensureMamaHomeNest();
           if (nest && nest.nest && !nest.egg) {
             this.scene.layEgg(nest, undefined, true);
             this.scene.burst(nest.x, nest.y - 12, 0xffd54f, 16);
-            this.scene.floatText(nest.x, nest.y - 35, '🥚 Mama Dove laid a warm egg in the nest!', '#ffd54f', '#422817');
-            this.scene.toast('Mama Dove laid a warm egg in a cozy nest cup!');
+            this.scene.floatText(nest.x, nest.y - 35, '🥚 Mama Songbird laid an egg & warms it!', '#ffd54f', '#422817');
+            this.scene.toast('Mama Songbird laid a warm egg in her nest!');
           }
-          this.timer = 20;
+          anySelf.mamaPregnancy = 0;
+          f.spr.x = nest.x;
+          f.spr.y = nest.y - 12;
+          nest.bird = { dead: false } as any; // Mama sits on the egg to keep it warm (1.85x speed)!
+          this.mamaSpot = nest;
+          this.mamaState = 'warmEgg';
+        }
+        break;
+      }
 
-          // Free the nest spot so other birds can incubate the egg!
-          if (this.mamaSpot) {
-            this.mamaSpot.bird = undefined;
-            this.mamaSpot = undefined;
-          }
-          // Take flight immediately!
+      case 'warmEgg': {
+        const nest = this.mamaSpot ?? this.mamaHomeNest;
+        if (!nest || !nest.egg) {
+          // Egg hatched into a baby songbird! Take flight for the next cycle!
+          if (nest) nest.bird = undefined;
+          this.mamaSpot = undefined;
+          this.timer = 18;
           this.mamaState = 'fly';
           this.tx = Phaser.Math.Between(100, W - 100);
           this.wy = Phaser.Math.Between(120, 360);
-          this.scene.burst(f.spr.x, f.spr.y, 0x3fae55, 6);
+          this.scene.burst(f.spr.x, f.spr.y, 0x3fae55, 8);
+          break;
+        }
+        // Sit cozily on her nest warming the egg
+        f.spr.x = nest.x;
+        f.spr.y = nest.y - 12;
+        f.spr.rotation = 0;
+        f.wing.rotation = -0.05 + Math.sin(t * 0.004) * 0.03;
+        f.flip.y = Math.sin(t * 0.008) * 1.2;
+        if (Math.random() < dt * 1.8) {
+          this.scene.burst(nest.x, nest.y - 18, 0xfef08a, 2);
         }
         break;
       }
@@ -3237,92 +7044,270 @@ export class Pet {
     }
     const g = this.pipCavityGfx;
     g.clear();
-    const cx = 160;
-    const cy = 385;
+    const cx = this.pipCavityX;
+    const cy = this.pipCavityY;
+    const facingLeft = this.pipFacingLeft;
     if (this.pipCavityProgress <= 0) return;
 
-    if (this.pipCavityProgress < 30) {
-      // Stage 1: Chipped bark notch
-      g.fillStyle(0x3e200c, 0.95);
-      g.fillEllipse(cx, cy, 10, 14);
-      g.lineStyle(2, 0xa66e3b, 0.8);
-      g.strokeEllipse(cx, cy, 10, 14);
-    } else if (this.pipCavityProgress < 60) {
-      // Stage 2: Cavity hollow opening
+    const p = this.pipCavityProgress;
+
+    // Stage 1: Bark Pitting & Flaking (1% - 12%)
+    if (p < 12) {
+      const t = p / 12;
+      const rx = 6 * (0.3 + t * 0.7);
+      const ry = 9 * (0.3 + t * 0.7);
+      g.fillStyle(0x4a2e1b, 0.85);
+      g.fillEllipse(cx, cy, rx, ry);
+      g.lineStyle(1.5, 0x8a5528, 0.9);
+      g.strokeEllipse(cx, cy, rx, ry);
+      // Small exploratory chips and flaking bark
+      g.fillStyle(0xd49b55, 0.9);
+      g.fillTriangle(cx - rx, cy - 2, cx - rx - 3, cy - 5, cx - rx - 1, cy + 1);
+      g.fillTriangle(cx + rx, cy + 2, cx + rx + 3, cy + 4, cx + rx + 1, cy - 2);
+    }
+    // Stage 2: Cambium Scratch & Sapwood Notch (12% - 25%)
+    else if (p < 25) {
+      const t = (p - 12) / 13;
+      const rx = 8 + t * 4;
+      const ry = 11 + t * 5;
+      g.fillStyle(0x3a2010, 0.9);
+      g.fillEllipse(cx, cy, rx, ry);
+      // Raw fibrous sapwood exposed
+      g.fillStyle(0xd49b55, 0.95);
+      g.fillEllipse(cx, cy, rx * 0.7, ry * 0.65);
+      g.lineStyle(2, 0xa66e3b, 0.9);
+      g.strokeEllipse(cx, cy, rx, ry);
+      // Chipped wood splinters
+      g.fillStyle(0xcaa060, 0.95);
+      g.fillTriangle(cx - rx, cy, cx - rx - 5, cy - 4, cx - rx - 2, cy + 4);
+      g.fillTriangle(cx + rx, cy, cx + rx + 5, cy - 3, cx + rx + 3, cy + 5);
+    }
+    // Stage 3: Circular Rim Shaping & Beveling (25% - 38%)
+    else if (p < 38) {
+      const t = (p - 25) / 13;
+      const r = 12 + t * 3;
+      // Recessed notch
       g.fillStyle(0x271408, 0.95);
+      g.fillCircle(cx, cy, r);
+      // Clean circular beveled outer ring
+      g.lineStyle(3, 0xb87d46, 0.95);
+      g.strokeCircle(cx, cy, r);
+      // Shadow gradient inside
+      g.fillStyle(0x150b04, 0.8);
+      g.fillCircle(cx - (facingLeft ? 2 : -2), cy, r * 0.65);
+    }
+    // Stage 4: Horizontal Tunnel Boring (38% - 52%)
+    else if (p < 52) {
+      // Deep dark cylindrical tunnel bore hole into trunk core
+      g.fillStyle(0x180c05, 1.0);
       g.fillEllipse(cx, cy, 16, 22);
-      g.lineStyle(2, 0xa66e3b, 0.85);
-      g.strokeEllipse(cx, cy, 16, 22);
-    } else if (this.pipCavityProgress < 100) {
-      // Stage 3: Deep hollow chamber
-      g.fillStyle(0x1a0d05, 1);
-      g.fillEllipse(cx, cy, 22, 30);
-      g.lineStyle(3, 0xb87d46, 0.9);
-      g.strokeEllipse(cx, cy, 22, 30);
-    } else {
-      // Stage 4: Finished cozy woodpecker roost cavity home!
-      g.fillStyle(0x100803, 1);
-      g.fillEllipse(cx, cy, 26, 36);
-      g.fillStyle(0x080402, 1);
-      g.fillEllipse(cx - 2, cy - 2, 20, 28);
-      // Soft sawdust bedding at bottom
-      g.fillStyle(0xcaa060, 0.8);
-      g.fillEllipse(cx, cy + 12, 18, 8);
-      // Beveled bark rim
+      g.fillStyle(0x0a0402, 1.0);
+      g.fillEllipse(cx - (facingLeft ? 3 : -3), cy, 12, 16);
       g.lineStyle(3, 0xc48246, 0.95);
-      g.strokeEllipse(cx, cy, 26, 36);
+      g.strokeEllipse(cx, cy, 16, 22);
+    }
+    // Stage 5: Vertical Chamber Excavation (52% - 66%)
+    else if (p < 66) {
+      // Hollowed downward cavern interior chamber
+      g.fillStyle(0x180c05, 1.0);
+      g.fillEllipse(cx, cy + 5, 20, 28);
+      // Deep shaded cavern core
+      g.fillStyle(0x050201, 1.0);
+      g.fillEllipse(cx - (facingLeft ? 2 : -2), cy + 4, 15, 22);
+      // Entrance beveled rim
+      g.lineStyle(3, 0xc48246, 0.95);
+      g.strokeEllipse(cx, cy, 18, 24);
+    }
+    // Stage 6: Chamber Smoothing & Cedar Sawdust Bedding + Perch Peg (66% - 80%)
+    else if (p < 80) {
+      // Deep cavern hollow
+      g.fillStyle(0x180c05, 1.0);
+      g.fillEllipse(cx, cy + 5, 22, 30);
+      g.fillStyle(0x050201, 1.0);
+      g.fillEllipse(cx - (facingLeft ? 2 : -2), cy + 3, 16, 24);
+      // Soft golden cedar sawdust bedding layer
+      g.fillStyle(0xe0a957, 0.95);
+      g.fillEllipse(cx, cy + 14, 15, 7);
+      // Beveled entrance rim
+      g.lineStyle(3, 0xc48246, 0.95);
+      g.strokeEllipse(cx, cy, 18, 24);
+      // Carved wooden perch peg under doorway
+      g.fillStyle(0x935d32, 1.0);
+      g.fillRoundedRect(cx - 8, cy + 16, 16, 4, 2);
+    }
+    // Stage 7: Weatherproofing & Bark Roof Awning (80% - 94%)
+    else if (p < 94) {
+      // Deep cavern hollow
+      g.fillStyle(0x180c05, 1.0);
+      g.fillEllipse(cx, cy + 5, 23, 32);
+      g.fillStyle(0x050201, 1.0);
+      g.fillEllipse(cx - (facingLeft ? 2 : -2), cy + 3, 17, 25);
+      // Soft cedar sawdust bedding
+      g.fillStyle(0xe0a957, 0.95);
+      g.fillEllipse(cx, cy + 14, 16, 7);
+      // Beveled entrance rim
+      g.lineStyle(3, 0xc48246, 0.95);
+      g.strokeEllipse(cx, cy, 18, 24);
+      // Carved wooden perch peg
+      g.fillStyle(0x935d32, 1.0);
+      g.fillRoundedRect(cx - 9, cy + 17, 18, 4, 2);
+      // Weatherproof bark roof awning canopy over doorway
+      g.fillStyle(0x361d10, 1.0);
+      g.fillTriangle(cx - 15, cy - 12, cx + 15, cy - 12, cx, cy - 23);
+      g.lineStyle(2, 0x6e3d22, 0.95);
+      g.strokeTriangle(cx - 15, cy - 12, cx + 15, cy - 12, cx, cy - 23);
+    }
+    // Stage 8: Completed Roost Haven + Peek-a-boo Nestling Chick! (94% - 100%)
+    else {
+      // Deep interior cavern
+      g.fillStyle(0x180c05, 1.0);
+      g.fillEllipse(cx, cy + 5, 24, 34);
+      g.fillStyle(0x050201, 1.0);
+      g.fillEllipse(cx - (facingLeft ? 2 : -2), cy + 3, 18, 26);
+      // Soft cedar sawdust bedding
+      g.fillStyle(0xe0a957, 0.95);
+      g.fillEllipse(cx, cy + 15, 17, 8);
+      // Beveled entrance rim
+      g.lineStyle(3, 0xc48246, 0.95);
+      g.strokeEllipse(cx, cy, 19, 25);
+      // Carved wooden perch peg
+      g.fillStyle(0x935d32, 1.0);
+      g.fillRoundedRect(cx - 10, cy + 18, 20, 5, 2);
+      // Protective bark roof awning canopy
+      g.fillStyle(0x361d10, 1.0);
+      g.fillTriangle(cx - 16, cy - 12, cx + 16, cy - 12, cx, cy - 24);
+      g.lineStyle(2, 0x6e3d22, 0.95);
+      g.strokeTriangle(cx - 16, cy - 12, cx + 16, cy - 12, cx, cy - 24);
+
+      // Cute peek-a-boo baby nestling chick!
+      g.fillStyle(0xffe066, 1.0);
+      g.fillCircle(cx, cy + 3, 7.5); // Head
+      g.fillStyle(0xf97316, 1.0);
+      g.fillTriangle(cx - 2.5, cy + 4, cx + 2.5, cy + 4, cx, cy + 8); // Beak
+      g.fillStyle(0x111111, 1.0);
+      g.fillCircle(cx - 3, cy + 1, 1.5); // Left eye
+      g.fillCircle(cx + 3, cy + 1, 1.5); // Right eye
     }
   }
 
   private updateWoodpecker(dt: number, t: number) {
-    // 1. Excavating home on the oak tree trunk (Takes 5 minutes = 300 seconds!)
-    if (this.pipBuildTime < 300) {
-      this.pipBuildTime += dt;
-      this.pipCavityProgress = Math.min(100, (this.pipBuildTime / 300) * 100);
+    // 1. Excavating progressive tree house across 8 stages (Takes exactly 5 min = 300 seconds!)
+    if (this.pipBuildTime < this.pipBuildDuration) {
+      // Natural progression: builds at steady rate when pecking
+      const buildRate = this.pipIsPecking ? 1.0 : 0.25;
+      this.pipBuildTime = Math.min(this.pipBuildDuration, this.pipBuildTime + dt * buildRate);
+      this.pipCavityProgress = Math.min(100, (this.pipBuildTime / this.pipBuildDuration) * 100);
       this.drawPipCavity();
 
-      this.timer -= dt;
-      if (this.timer <= 0) {
-        this.timer = 12 + Math.random() * 6; // Periodically chips with splinters
-        this.scene.burst(166, 385, 0xcaa060, 6);
-        this.scene.burst(166, 385, 0x7c4d28, 4);
-        const minsLeft = Math.ceil((300 - this.pipBuildTime) / 60);
-        const pct = Math.floor(this.pipCavityProgress);
-        this.scene.floatText(192, 355, `🪵 Chipping Hollow (${pct}% - ~${minsLeft}m left)`, '#fde047', '#451a03');
-      }
+      const toastSideX = this.img.x + (this.pipFacingLeft ? 14 : -14);
 
-      if (this.pipBuildTime >= 300 && !this.pipCavityFinished) {
+      // 8 authentic ornithological stages milestones:
+      if (this.pipCavityProgress >= 12 && !this.pipMilestones.has(12)) {
+        this.pipMilestones.add(12);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 8);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 1/8: Bark Pitting & Flakes! (12%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 25 && !this.pipMilestones.has(25)) {
+        this.pipMilestones.add(25);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 10);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 2/8: Cambium Sapwood Notch! (25%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 38 && !this.pipMilestones.has(38)) {
+        this.pipMilestones.add(38);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 12);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 3/8: Circular Entrance Rim Carved! (38%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 52 && !this.pipMilestones.has(52)) {
+        this.pipMilestones.add(52);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 14);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 4/8: Horizontal Tunnel Bored! (52%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 66 && !this.pipMilestones.has(66)) {
+        this.pipMilestones.add(66);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 16);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 5/8: Vertical Chamber Cavern Hollowed! (66%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 80 && !this.pipMilestones.has(80)) {
+        this.pipMilestones.add(80);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xffd54f, 18);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 6/8: Cedar Sawdust Bedding & Perch! (80%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 94 && !this.pipMilestones.has(94)) {
+        this.pipMilestones.add(94);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xffd54f, 20);
+        this.scene.floatText(toastSideX, this.img.y - 28, '🪵 Stage 7/8: Weatherproof Bark Roof Awning! (94%)', '#fde047', '#451a03');
+      }
+      if (this.pipCavityProgress >= 100 && !this.pipCavityFinished) {
         this.pipCavityFinished = true;
         this.pipCavityProgress = 100;
         this.drawPipCavity();
-        this.scene.burst(160, 385, 0x4ade80, 20);
-        this.scene.burst(160, 385, 0xffd54f, 16);
-        this.scene.floatText(192, 355, '🏡 Woodpecker Home Finished! (5 min)', '#4ade80', '#14532d');
-        this.scene.toast('Pip finished excavating his cozy tree-hollow roost after 5 minutes of hard work!');
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0x4ade80, 28);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xffd54f, 24);
+        this.scene.floatText(toastSideX, this.img.y - 32, '🏡 Stage 8/8: Tree House Finished! Baby Chick moved in! 🎉', '#4ade80', '#14532d');
+        this.scene.toast('Pip finished building his 5-minute tree house! A baby chick moved in and will drop bonus golden seeds!');
+      }
+
+      // Periodic progress ticker and chips
+      this.timer -= dt;
+      if (this.timer <= 0) {
+        this.timer = 12 + Math.random() * 6;
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 6);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0x7c4d28, 4);
+        const secLeft = Math.max(0, Math.ceil(this.pipBuildDuration - this.pipBuildTime));
+        const mins = Math.floor(secLeft / 60);
+        const secs = secLeft % 60;
+        const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+        const pct = Math.floor(this.pipCavityProgress);
+        const stageNum =
+          pct < 12 ? 1 : pct < 25 ? 2 : pct < 38 ? 3 : pct < 52 ? 4 : pct < 66 ? 5 : pct < 80 ? 6 : pct < 94 ? 7 : 8;
+        this.scene.floatText(
+          toastSideX,
+          this.img.y - 28,
+          `🪵 Tree House (Stage ${stageNum}/8 • ${pct}% • ${timeStr} left)`,
+          '#fde047',
+          '#451a03'
+        );
+      }
+    } else if (this.pipCavityFinished) {
+      // Completed Tree House Perk: Baby Chick periodically peeks out & drops bonus golden seed!
+      this.pipChickGiftTimer -= dt;
+      if (this.pipChickGiftTimer <= 0) {
+        this.pipChickGiftTimer = 18 + Math.random() * 8;
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xffd54f, 12);
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0x4ade80, 8);
+        this.scene.floatText(
+          this.pipCavityX,
+          this.pipCavityY - 26,
+          '🐣 Baby Chick: *chirp!* +1 Golden Seed ✨',
+          '#fde047',
+          '#451a03'
+        );
+        const dropX = this.pipCavityX + (this.pipFacingLeft ? -22 : 22);
+        this.scene.dropFood(dropX, this.pipCavityY, true, 2);
       }
     }
 
-    // 2. Trunk Movement: Hop vertically between bark spots on the oak tree
-    this.pipHopT -= dt;
-    if (this.pipHopT <= 0) {
-      this.pipHopT = 4.2 + Math.random() * 3.0;
-      this.pipIdx = (this.pipIdx + 1) % this.pipSpots.length;
-      const target = this.pipSpots[this.pipIdx];
-      this.scene.burst(this.img.x, this.img.y, 0xffffff, 3);
-      this.scene.tweens.add({
-        targets: this.img,
-        x: target.x,
-        y: target.y,
-        duration: 320,
-        ease: 'Cubic.easeOut',
-      });
+    // 2. Trunk Movement: Pip STAYS firmly anchored at his chosen location on the tree!
+    this.img.x = this.pipStartX;
+    this.img.y = this.pipStartY;
+
+    // Natural pecking cadence: rhythmic pecking bursts with brief alert pauses
+    this.pipPeckCycleT -= dt;
+    if (this.pipPeckCycleT <= 0) {
+      this.pipIsPecking = !this.pipIsPecking;
+      this.pipPeckCycleT = this.pipIsPecking ? 2.2 + Math.random() * 1.0 : 1.2 + Math.random() * 0.8;
     }
 
     // Woodpecker drumming animation against the tree bark
-    const drumming = Math.sin(t * 0.04) > 0.35;
-    this.img.rotation = -0.1 + (drumming ? Math.sin(t * 0.08) * 0.2 : 0);
-    if (drumming && Math.random() < 0.12) {
-      this.scene.burst(this.img.x - 14, this.img.y - 8, 0xcaa060, 1);
+    const baseRot = this.pipFacingLeft ? -0.12 : 0.12;
+    if (this.pipIsPecking) {
+      const drumRot = Math.sin(t * 0.04) * (this.pipFacingLeft ? 0.22 : -0.22);
+      this.img.rotation = baseRot + drumRot;
+      if (Math.random() < 0.08) {
+        this.scene.burst(this.pipCavityX, this.pipCavityY, 0xcaa060, 1);
+      }
+    } else {
+      this.img.rotation = baseRot;
     }
 
     // 3. Spreading seeds whenever ANY bird turns green:
@@ -3346,15 +7331,31 @@ export class Pet {
       }
 
       const greenCount = hungryBirds.length;
-      this.scene.burst(this.img.x - 16, this.img.y, 0xc8b27a, 14);
-      this.scene.floatText(this.img.x, this.img.y - 32, `🌿 Pip drummed ${greenCount} tree-top seed${greenCount > 1 ? 's' : ''}!`, '#38bdf8', '#0f172a');
+      this.scene.burst(this.pipCavityX, this.img.y, 0xc8b27a, 14);
+      this.scene.floatText(
+        this.img.x,
+        this.img.y - 32,
+        `🌿 Pip drummed ${greenCount} tree-top maple seed${greenCount > 1 ? 's' : ''}!`,
+        '#38bdf8',
+        '#0f172a'
+      );
 
-      // Dispense exactly greenCount Level 1 seeds randomly from top canopy of that oak tree (TX_L = 160)!
+      // Rapid construction boost during canopy drum sessions!
+      this.pipBuildTime = Math.min(this.pipBuildDuration, this.pipBuildTime + 2.0);
+
+      // Dispense exactly greenCount Level 2 Maple seeds randomly from top canopy of Pip's tree!
+      const canCenter = this.pipTree?.canopyX ?? this.pipTree?.trunkX ?? 160;
+      const canRadius = (this.pipTree?.canopyRadius ?? 160) * (this.pipTree?.scale ?? 1.0);
+      const topY = this.pipTree?.topY ?? 180;
       for (let i = 0; i < greenCount; i++) {
         this.scene.time.delayedCall(i * 120, () => {
-          const dropX = Phaser.Math.Clamp(160 + Phaser.Math.Between(-110, 110), 55, 275);
-          const dropY = Phaser.Math.Between(75, 140);
-          this.scene.dropFood(dropX, dropY, true, 1);
+          const dropX = Phaser.Math.Clamp(
+            canCenter + Phaser.Math.Between(-canRadius * 0.65, canRadius * 0.65),
+            55,
+            W - 55
+          );
+          const dropY = Phaser.Math.Between(topY - 30, topY + 40);
+          this.scene.dropFood(dropX, dropY, true, 2); // Level 2: Maple Samara Seeds!
           this.scene.burst(dropX, dropY, 0x86efac, 5);
           this.scene.burst(dropX, dropY, 0x3fae55, 3);
         });
@@ -3363,114 +7364,973 @@ export class Pet {
   }
 
   private updateButterfly(dt: number, t: number) {
+    this.knockdownCooldown = Math.max(0, this.knockdownCooldown - dt);
+
+    if (this.butterflyState === 'tumble') {
+      this.tumbleTime = (this.tumbleTime || 0) + dt;
+      this.tumbleVy += 500 * dt;
+      this.tumbleVx *= 0.98;
+      this.img.x += this.tumbleVx * dt;
+      this.img.y += this.tumbleVy * dt;
+      this.img.rotation += (this.tumbleVx >= 0 ? 1 : -1) * 3.2 * dt;
+
+      if (this.img.x < 50) { this.img.x = 50; this.tumbleVx = Math.abs(this.tumbleVx) * 0.5; }
+      if (this.img.x > W - 50) { this.img.x = W - 50; this.tumbleVx = -Math.abs(this.tumbleVx) * 0.5; }
+
+      // Flutter flight recovery reflex if airborne
+      if (this.tumbleTime > 0.36 && this.img.y < 530) {
+        this.img.rotation = Phaser.Math.Linear(this.img.rotation, 0, dt * 8);
+        this.tumbleVy -= 920 * dt;
+        if (Math.abs(this.img.rotation) < 0.28 && this.tumbleVy < 30) {
+          this.butterflyState = 'fly';
+          this.flightTime = 3.5;
+          this.img.rotation = 0;
+          this.tumbleTime = 0;
+          this.scene.burst(this.img.x, this.img.y, 0xfde047, 5);
+          return;
+        }
+      }
+
+      if (this.img.y >= 610) {
+        this.img.y = 610;
+        this.img.rotation = 0;
+        this.butterflyState = 'shakeOff';
+        this.shakeOffTimer = 1.3;
+        this.tumbleTime = 0;
+        this.scene.burst(this.img.x, 612, 0x4ade80, 4);
+      }
+      return;
+    }
+
+    if (this.butterflyState === 'shakeOff') {
+      this.shakeOffTimer -= dt;
+      this.img.rotation = Math.sin(t * 0.04) * 0.22;
+      if (Math.random() < 0.08) {
+        this.scene.burst(this.img.x + (Math.random() - 0.5) * 12, this.img.y - 14, 0xfde047, 1);
+      }
+      if (this.shakeOffTimer <= 0) {
+        this.img.rotation = 0;
+        this.butterflyState = 'fly';
+        this.flightTime = 3.5;
+        this.img.y -= 15;
+        this.tx = Phaser.Math.Between(100, W - 100);
+        this.wy = Phaser.Math.Between(160, 360);
+        this.scene.burst(this.img.x, this.img.y, 0xffffff, 4);
+      }
+      return;
+    }
+
     this.img.scaleX = (0.5 + 0.5 * Math.abs(Math.sin(t * 0.02))) * 0.9;
     const c = this.scene.nearestCoin(this.img.x, this.img.y);
-    let tx = this.tx;
-    let ty = this.wy;
-    let speed = 70;
+
     if (c) {
-      tx = c.img.x;
-      ty = c.img.y;
-      speed = 170;
-    } else if (Math.abs(this.img.x - this.tx) < 12) {
-      this.tx = Phaser.Math.Between(60, W - 60);
-      this.wy = Phaser.Math.Between(100, 450);
+      // Prioritize collecting fallen coins!
+      if (this.butterflyState === 'perched_flower') {
+        this.butterflyState = 'fly';
+        this.seekingFlower = false;
+        this.targetFlower = null;
+      }
+      const tx = c.img.x;
+      const ty = c.img.y;
+      const speed = 180;
+      const dx = tx - this.img.x;
+      const dy = ty - this.img.y;
+      const d = Math.hypot(dx, dy);
+
+      if (dx < -3) {
+        this.facingLeft = true;
+        this.img.setFlipX(true);
+      } else if (dx > 3) {
+        this.facingLeft = false;
+        this.img.setFlipX(false);
+      }
+
+      if (d > 4) {
+        this.img.x = Phaser.Math.Clamp(this.img.x + (dx / d) * speed * dt, 50, W - 50);
+        this.img.y = Phaser.Math.Clamp(this.img.y + (dy / d) * speed * dt + Math.sin(t * 0.01) * 18 * dt, 50, 612);
+      }
+      if (d < 26) {
+        this.scene.collectCoin(c, this.img.x, this.img.y);
+        this.flightTime = Phaser.Math.FloatBetween(2.0, 4.0);
+      }
+      return;
     }
-    const d = Phaser.Math.Distance.Between(this.img.x, this.img.y, tx, ty);
+
+    // No coins to pick up: autonomous natural butterfly activity
+    if (this.butterflyState === 'perched_flower' && this.targetFlower) {
+      // Perched on meadow flower: sipping nectar, flutter-basking
+      this.flowerTimer -= dt;
+      this.pollenTimer -= dt;
+
+      // Rest neatly on blossom petals with subtle breathing hover
+      const flowerY = this.targetFlower.y - 10;
+      this.img.x = this.targetFlower.x;
+      this.img.y = flowerY + Math.sin(t * 0.003) * 0.6;
+
+      // Pollen / nectar sparkle bursts
+      if (this.pollenTimer <= 0) {
+        this.pollenTimer = 1.3;
+        this.scene.burst(this.img.x, flowerY - 4, this.targetFlower.color ?? 0xffd23f, 3);
+      }
+
+      // Finish sipping nectar and take off
+      if (this.flowerTimer <= 0) {
+        this.butterflyState = 'fly';
+        this.seekingFlower = false;
+        this.targetFlower = null;
+        this.img.y -= 10; // Lift-off upward boost
+        this.flightTime = Phaser.Math.FloatBetween(4.0, 7.5);
+        this.tx = Phaser.Math.Between(80, W - 80);
+        this.wy = Phaser.Math.Between(130, 360);
+      }
+      return;
+    }
+
+    // In flight: flitting through the air or swooping towards a flower
+    this.flightTime -= dt;
+
+    // Check if arrived at targeted ground flower
+    const dTarget = Phaser.Math.Distance.Between(this.img.x, this.img.y, this.tx, this.wy);
+    if (this.seekingFlower && this.targetFlower && dTarget < 16) {
+      this.butterflyState = 'perched_flower';
+      this.flowerTimer = Phaser.Math.FloatBetween(3.5, 6.5);
+      this.pollenTimer = 0.5;
+      this.img.x = this.targetFlower.x;
+      this.img.y = this.targetFlower.y - 10;
+      if (Math.random() < 0.3) {
+        this.scene.floatText(
+          this.img.x,
+          this.img.y - 28,
+          Phaser.Utils.Array.GetRandom(['🌸 Sipping Nectar...', '✨ Pollinating', '🌸 Sweet Blossom!']),
+          '#f472b6',
+          '#1f2937'
+        );
+      }
+      return;
+    }
+
+    // Pick new target if reached destination or flight timer elapsed
+    if (dTarget < 14 || this.flightTime <= 0) {
+      const flowers = this.scene.getGroundFlowers();
+      // ~65% chance to visit a ground flower when free, 35% chance to drift across the sky
+      const shouldVisitFlower = flowers.length > 0 && Math.random() < 0.65;
+      if (shouldVisitFlower) {
+        const candidates = flowers.filter((f) => Math.abs(f.x - this.img.x) > 40);
+        this.targetFlower = Phaser.Utils.Array.GetRandom(candidates.length > 0 ? candidates : flowers);
+        this.tx = this.targetFlower.x;
+        this.wy = this.targetFlower.y - 12;
+        this.seekingFlower = true;
+        this.flightTime = 7.0; // Max time to reach flower
+      } else {
+        this.tx = Phaser.Math.Between(80, W - 80);
+        this.wy = Phaser.Math.Between(120, 420);
+        this.seekingFlower = false;
+        this.targetFlower = null;
+        this.flightTime = Phaser.Math.FloatBetween(4.0, 7.5);
+      }
+    }
+
+    const dx = this.tx - this.img.x;
+    const dy = this.wy - this.img.y;
+    const d = Math.hypot(dx, dy);
+
+    if (dx < -3) {
+      this.facingLeft = true;
+      this.img.setFlipX(true);
+    } else if (dx > 3) {
+      this.facingLeft = false;
+      this.img.setFlipX(false);
+    }
+
+      const speed = this.seekingFlower ? 75 : 65;
     if (d > 4) {
-      this.img.x += ((tx - this.img.x) / d) * speed * dt;
-      this.img.y += ((ty - this.img.y) / d) * speed * dt + Math.sin(t * 0.01) * 0.6;
+      this.img.x += (dx / d) * speed * dt;
+      this.img.y += (dy / d) * speed * dt + Math.sin(t * 0.007 + this.img.x * 0.03) * 22 * dt;
     }
-    if (c && d < 26) this.scene.collectCoin(c, this.img.x, this.img.y);
+
+    // Keep Flutter strictly inside the visible terrarium bounds at all times!
+    if (this.img.x < 55 || this.img.x > W - 55 || this.img.y < 55 || this.img.y > 612) {
+      this.img.x = Phaser.Math.Clamp(this.img.x, 55, W - 55);
+      this.img.y = Phaser.Math.Clamp(this.img.y, 55, 612);
+      this.tx = Phaser.Math.Between(120, W - 120);
+      this.wy = Phaser.Math.Between(120, 400);
+      this.seekingFlower = false;
+      this.targetFlower = null;
+    }
   }
 
   private updateMagpie(dt: number, t: number) {
-    this.img.x += Math.cos(t * 0.002) * 80 * dt;
-    this.img.y += Math.sin(t * 0.003) * 60 * dt;
-    this.timer -= dt;
-    if (this.timer <= 0) {
-      this.timer = 24;
-      this.scene.burst(this.img.x, this.img.y, 0x38bdf8, 12);
-      this.scene.dropCoin(this.img.x, this.img.y + 20, 200, 'coin_gold');
-      this.scene.floatText(this.img.x, this.img.y - 30, 'Grimm Brought Loot! +200c', '#38bdf8', '#0f172a');
+    const anySelf = this as any;
+    const groundY = 616;
+
+    // 1. Update active Shadow Clones (3 clones that Naruto-run at enemies, deal light damage, and disappear in a puff of smoke!)
+    const clones: {
+      active: boolean;
+      x: number;
+      y: number;
+      vx: number;
+      vy: number;
+      dir: number;
+      timer: number;
+      delayT: number;
+      smokePoofT: number;
+      targetPred?: Predator;
+      patrolTx: number;
+    }[] = (anySelf.magpieClones ??= [
+      { active: false, x: 0, y: groundY, vx: 0, vy: 0, dir: 1, timer: 0, delayT: 0, smokePoofT: 0, patrolTx: 260 },
+      { active: false, x: 0, y: groundY, vx: 0, vy: 0, dir: 1, timer: 0, delayT: 0, smokePoofT: 0, patrolTx: 640 },
+      { active: false, x: 0, y: groundY, vx: 0, vy: 0, dir: 1, timer: 0, delayT: 0, smokePoofT: 0, patrolTx: 980 },
+    ]);
+
+    let anyCloneActive = false;
+    const livingPreds = this.scene.predators.filter(
+      (p) => !p.dying && !p.gone && !(p.kind === 'vulture' && p.vultureState === 'dormant')
+    );
+
+    for (let i = 0; i < clones.length; i++) {
+      const c = clones[i];
+      if (c.smokePoofT > 0) {
+        c.smokePoofT = Math.max(0, c.smokePoofT - dt);
+      }
+      if (!c.active) continue;
+      anyCloneActive = true;
+
+      if (c.delayT > 0) {
+        c.delayT = Math.max(0, c.delayT - dt);
+        continue;
+      }
+
+      c.timer -= dt;
+      // Pick or refresh target enemy for this Shadow Clone
+      if (!c.targetPred || c.targetPred.dying || c.targetPred.gone) {
+        c.targetPred = livingPreds.length > 0 ? livingPreds[i % livingPreds.length] : undefined;
+      }
+
+      const cloneSpeed = 295;
+      if (c.targetPred) {
+        const tx = c.targetPred.spr.x;
+        const ty = c.targetPred.spr.y;
+        const dx = tx - c.x;
+        const dy = ty - c.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        c.vx = (dx / dist) * cloneSpeed;
+        c.vy = (dy / dist) * cloneSpeed;
+        c.x += c.vx * dt;
+        c.y += c.vy * dt;
+        if (Math.abs(c.vx) > 5) c.dir = c.vx >= 0 ? 1 : -1;
+
+        if (dist <= 48) {
+          // Light ninja strike + immediate disappearance in a puff of white smoke!
+          c.active = false;
+          c.smokePoofT = 0.55;
+          c.targetPred.hit(2, c.x, c.y);
+          c.targetPred.stun = Math.max(c.targetPred.stun, 0.35);
+          this.scene.burst(c.x, c.y, 0xf8fafc, 20); // White ninja smoke poof!
+          this.scene.burst(c.x, c.y, 0x38bdf8, 10);
+          this.scene.floatText(c.x, c.y - 30, '💨🥷 POOF! -2', '#f8fafc', '#0f172a');
+          this.scene.dropCoin(c.x, Math.min(groundY, c.y + 10), 15);
+          continue;
+        }
+      } else {
+        // No enemy alive: Naruto-run along the ground/branch and poof into smoke when timer ends
+        const dx = c.patrolTx - c.x;
+        const dy = groundY - c.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        if (dist > 14) {
+          c.vx = (dx / dist) * 230;
+          c.vy = (dy / dist) * 230;
+          c.x += c.vx * dt;
+          c.y += c.vy * dt;
+          if (Math.abs(c.vx) > 5) c.dir = c.vx >= 0 ? 1 : -1;
+        } else {
+          c.patrolTx = Phaser.Math.Between(180, W - 180);
+        }
+      }
+
+      if (c.timer <= 0) {
+        // Disappear in a puff of white ninja smoke!
+        c.active = false;
+        c.smokePoofT = 0.55;
+        this.scene.burst(c.x, c.y, 0xf8fafc, 18);
+        this.scene.floatText(c.x, c.y - 26, '💨 *poof!*', '#f8fafc', '#1e293b');
+      }
+    }
+
+    // 2. Naruto Hand Sign sequence (Tiger -> Snake -> Cross-Finger Kage Bunshin Seal)
+    if ((anySelf.magpieCastT ?? 0) > 0) {
+      anySelf.magpieCastT = Math.max(0, anySelf.magpieCastT - dt);
+      anySelf.magpieVx = 0;
+      anySelf.magpieVy = 0;
+      if (anySelf.magpieCastT <= 0 && anySelf.magpiePendingClone) {
+        anySelf.magpiePendingClone = false;
+        // Spawn 3 Shadow Clones in 3 puffs of white ninja smoke!
+        const offsets = [-56, 0, 56];
+        for (let i = 0; i < 3; i++) {
+          const sx = Phaser.Math.Clamp(this.img.x + offsets[i], 130, W - 130);
+          const sy = this.img.y;
+          const assignedPred = livingPreds.length > 0 ? livingPreds[i % livingPreds.length] : undefined;
+          const patrolTx = Phaser.Math.Between(180, W - 180);
+          const goalX = assignedPred ? assignedPred.spr.x : patrolTx;
+          clones[i].active = true;
+          clones[i].x = sx;
+          clones[i].y = sy;
+          clones[i].vx = 0;
+          clones[i].vy = 0;
+          clones[i].dir = goalX >= sx ? 1 : -1;
+          clones[i].timer = 4.2 + i * 0.25;
+          clones[i].delayT = i * 0.14; // Staggered 1-2-3 ninja rush!
+          clones[i].smokePoofT = 0.55;
+          clones[i].targetPred = assignedPred;
+          clones[i].patrolTx = patrolTx;
+          this.scene.burst(sx, sy - 10, 0xf8fafc, 18);
+          this.scene.burst(sx, sy - 10, 0x38bdf8, 8);
+        }
+        this.scene.floatText(
+          this.img.x,
+          this.img.y - 42,
+          '💨🥷 SHADOW CLONE JUTSU! (x3)',
+          '#38bdf8',
+          '#0f172a'
+        );
+      }
+      return;
+    }
+
+    // 3. Grimm's Real Monkey + Shinobi Movement:
+    //    - 'run': Naruto-runs along the meadow ground (y = 616) with arms swept straight behind his back!
+    //    - 'jump': Fast parabolic monkey leap onto a tree branch (or back to the ground) — NEVER slow-gliding in air!
+    //    - 'perch': Perched on a tree branch, scampering briefly before leaping to another branch or ground!
+    const state: 'run' | 'jump' | 'perch' = anySelf.magpieState ?? 'run';
+
+    if (state === 'jump') {
+      anySelf.magpieJumpT = (anySelf.magpieJumpT ?? 0) + dt;
+      const dur = anySelf.magpieJumpDur || 0.44;
+      const u = Math.min(1, anySelf.magpieJumpT / dur);
+      anySelf.magpieJumpProgress = u;
+      const fromX = anySelf.magpieFromX ?? this.img.x;
+      const fromY = anySelf.magpieFromY ?? this.img.y;
+      const toX = anySelf.magpieToX ?? this.tx;
+      const toY = anySelf.magpieToY ?? groundY;
+      const arcH = Math.min(135, Math.max(55, Math.abs(toX - fromX) * 0.32));
+
+      const prevX = this.img.x;
+      const prevY = this.img.y;
+      this.img.x = Phaser.Math.Linear(fromX, toX, u);
+      this.img.y = Phaser.Math.Linear(fromY, toY, u) - 4 * arcH * u * (1 - u);
+      anySelf.magpieVx = (this.img.x - prevX) / Math.max(0.001, dt);
+      anySelf.magpieVy = (this.img.y - prevY) / Math.max(0.001, dt);
+      if (toX >= fromX) this.img.setFlipX(false);
+      else this.img.setFlipX(true);
+
+      if (u >= 1) {
+        this.img.x = toX;
+        this.img.y = toY;
+        anySelf.magpieJumpProgress = 0;
+        if (toY >= groundY - 5) {
+          anySelf.magpieState = 'run';
+          this.tx = Phaser.Math.Between(180, W - 180);
+          this.scene.burst(toX, groundY - 4, 0xd6d3d1, 5);
+        } else {
+          anySelf.magpieState = 'perch';
+          anySelf.magpieBranchBaseX = toX;
+          anySelf.magpieBranchY = toY;
+          anySelf.magpiePerchTimer = Phaser.Math.FloatBetween(1.8, 3.0);
+          this.scene.burst(toX, toY, 0x4ade80, 5); // rustle leaves on landing!
+        }
+      }
+      return;
+    }
+
+    if (state === 'perch') {
+      // Sitting / scampering along the wooden tree branch
+      const baseX = anySelf.magpieBranchBaseX ?? this.img.x;
+      const branchY = anySelf.magpieBranchY ?? this.img.y;
+      this.img.y = branchY;
+      anySelf.magpieVx = 0;
+      anySelf.magpieVy = 0;
+
+      anySelf.magpiePerchTimer = (anySelf.magpiePerchTimer ?? 2.2) - dt;
+      if (anySelf.magpiePerchTimer <= 0) {
+        // Leap either to another tree branch or down to the ground to Naruto-run!
+        const branchSpots = this.scene.spots.filter(
+          (s) => s.y >= 190 && s.y <= 490 && Math.hypot(s.x - baseX, s.y - branchY) > 60
+        );
+        const jumpToBranch = branchSpots.length > 0 && Math.random() < 0.45;
+        const pick = jumpToBranch ? Phaser.Utils.Array.GetRandom(branchSpots) : undefined;
+        anySelf.magpieFromX = this.img.x;
+        anySelf.magpieFromY = this.img.y;
+        anySelf.magpieToX = pick
+          ? Phaser.Math.Clamp(pick.x + Phaser.Math.Between(-34, 34), 130, W - 130)
+          : Phaser.Math.Between(180, W - 180);
+        anySelf.magpieToY = pick ? pick.y - 6 : groundY;
+        anySelf.magpieJumpT = 0;
+        anySelf.magpieJumpDur = Phaser.Math.Clamp(
+          Math.hypot(anySelf.magpieToX - anySelf.magpieFromX, anySelf.magpieToY - anySelf.magpieFromY) / 310,
+          0.65,
+          1.0
+        );
+        anySelf.magpieState = 'jump';
+        return;
+      }
+    } else {
+      // 'run' state: NARUTO RUN along the meadow floor with hands swept straight behind his back!
+      this.img.y = groundY;
+      const runSpeed = 235;
+      const dx = this.tx - this.img.x;
+      if (Math.abs(dx) > 12) {
+        const dir = Math.sign(dx);
+        anySelf.magpieVx = dir * runSpeed;
+        anySelf.magpieVy = 0;
+        this.img.x += anySelf.magpieVx * dt;
+        this.img.setFlipX(dir < 0);
+      } else {
+        // Reached ground waypoint: either leap up onto a tree branch or pick a new Naruto-run target!
+        const branchSpots = this.scene.spots.filter(
+          (s) => s.y >= 210 && s.y <= 490 && Math.abs(s.x - this.img.x) < 280
+        );
+        if (branchSpots.length > 0 && Math.random() < 0.52) {
+          const pick = Phaser.Utils.Array.GetRandom(branchSpots);
+          anySelf.magpieFromX = this.img.x;
+          anySelf.magpieFromY = groundY;
+          anySelf.magpieToX = Phaser.Math.Clamp(pick.x + Phaser.Math.Between(-34, 34), 130, W - 130);
+          anySelf.magpieToY = pick.y - 6;
+          anySelf.magpieJumpT = 0;
+          anySelf.magpieJumpDur = Phaser.Math.Clamp(
+            Math.hypot(anySelf.magpieToX - anySelf.magpieFromX, anySelf.magpieToY - anySelf.magpieFromY) / 310,
+            0.65,
+            1.0
+          );
+          anySelf.magpieState = 'jump';
+          return;
+        } else {
+          this.tx = Phaser.Math.Between(180, W - 180);
+        }
+      }
+    }
+
+    // 4. Shadow Clone Jutsu Cooldown
+    if (!anyCloneActive) {
+      this.timer -= dt * (livingPreds.length > 0 ? 2.2 : 1.0);
+      if (this.timer <= 0) {
+        this.timer = 11.5;
+        anySelf.magpieCastDuration = 1.25;
+        anySelf.magpieCastT = 1.25;
+        anySelf.magpiePendingClone = true;
+        this.scene.burst(this.img.x, this.img.y - 14, 0x38bdf8, 12);
+        this.scene.floatText(
+          this.img.x,
+          this.img.y - 40,
+          '🐵🥷🙌 TIGER • SNAKE • RAM!',
+          '#38bdf8',
+          '#0f172a'
+        );
+      }
     }
   }
 
   private updateSnail(dt: number, t: number) {
-    this.img.x += 12 * dt;
-    if (this.img.x > W - 100) this.img.x = 100;
+    // Mossy creeps along the meadow floor with steady peristaltic movement
+    const speed = this.scene.chronoSlowMoActive ? 22 : 16;
+    this.img.x += this.dir * speed * dt;
+    this.img.y = this.baseY;
+
+    // Turn around at meadow boundaries
+    if (this.img.x > W - 110) {
+      this.img.x = W - 110;
+      this.dir = -1;
+      this.img.setFlipX(true);
+    } else if (this.img.x < 110) {
+      this.img.x = 110;
+      this.dir = 1;
+      this.img.setFlipX(false);
+    }
+
+    // Leave temporal slime puddles on the ground
+    if (Math.random() < 0.14) {
+      this.scene.addChronoSlime(this.img.x, this.img.y - 2);
+    }
+
+    // Chrono Timer handling & Predator Sensing Radius
+    const SNAIL_DANGER_RADIUS = 220;
+    const snailX = this.img.x;
+    const snailY = this.img.y;
+    const predatorNearby = this.scene.predators.some((p) => {
+      if (p.dying || p.gone) return false;
+      return Phaser.Math.Distance.Between(snailX, snailY, p.spr.x, p.spr.y) <= SNAIL_DANGER_RADIUS;
+    });
+
+    if (predatorNearby) {
+      if (!this.scene.chronoSlowMoActive) {
+        this.scene.triggerChronoSlowMo(snailX, snailY - 12);
+        this.scene.floatText(snailX, snailY - 45, '⚠️ PREDATOR IN RADIUS! TIME SLOWED!', '#ef4444', '#450a0a');
+      }
+      // Stays locked active while predator remains within the snail's radius!
+      const chronoDur = this.scene.hasSynergy('chrono_alchemy') ? 3.3 : 1.8;
+      this.scene.chronoSlowMoTimer = Math.max(this.scene.chronoSlowMoTimer, chronoDur);
+    }
   }
 
   private updateMole(dt: number, t: number) {
+    const anySelf = this as any;
+    anySelf.moleThrowT = Math.max(0, (anySelf.moleThrowT ?? 0) - dt);
+    if ((anySelf.moleBurrowT ?? 0) > 0) {
+      anySelf.moleBurrowT -= dt;
+      if (anySelf.moleBurrowT <= 0) {
+        this.img.x = Phaser.Math.Between(180, W - 180);
+        this.dir = this.img.x < W / 2 ? 1 : -1;
+        this.img.setFlipX(this.dir < 0);
+        this.scene.burst(this.img.x, this.img.y - 6, 0x78553a, 8);
+      }
+      return;
+    }
+
+    anySelf.moleIdleBurrowT = (anySelf.moleIdleBurrowT ?? 4.5) - dt;
+
+    const hasEnemy = this.scene.predators.some(
+      (pr) => !pr.dying && !pr.gone && !(pr.kind === 'vulture' && pr.vultureState === 'dormant')
+    );
+    if (!hasEnemy) {
+      // Wait quietly in burrow until an enemy appears, burrowing to fresh spots every few seconds
+      if (this.timer < 1.5) this.timer = 1.5;
+      if (anySelf.moleIdleBurrowT <= 0) {
+        anySelf.moleIdleBurrowT = Phaser.Math.FloatBetween(3.5, 5.5);
+        anySelf.moleBurrowT = 0.85;
+        this.scene.burst(this.img.x, this.img.y - 6, 0x78553a, 6);
+      }
+      return;
+    }
+
     this.timer -= dt;
     if (this.timer <= 0) {
-      this.timer = 20;
-      this.scene.throwPinecone(this.img.x, this.img.y - 20);
+      this.timer = 10;
+      anySelf.moleThrowT = 0.75;
+      anySelf.moleBurrowQueued = true;
+      anySelf.moleIdleBurrowT = Phaser.Math.FloatBetween(3.5, 5.5);
+      this.scene.throwPinecone(this.img.x, this.img.y - 24);
+      this.scene.burst(this.img.x, this.img.y - 10, 0xfbbf24, 6);
+    } else if ((anySelf.moleBurrowQueued || anySelf.moleIdleBurrowT <= 0) && (anySelf.moleThrowT ?? 0) <= 0) {
+      anySelf.moleBurrowQueued = false;
+      anySelf.moleIdleBurrowT = Phaser.Math.FloatBetween(3.5, 5.5);
+      anySelf.moleBurrowT = 0.85;
+      this.scene.burst(this.img.x, this.img.y - 6, 0x78553a, 6);
     }
   }
 
   private updateHound(dt: number, t: number) {
-    this.walk(this.tx, 45, dt, t);
-    if (Math.abs(this.img.x - this.tx) < 10) this.tx = Phaser.Math.Between(150, W - 150);
+    const anySelf = this as any;
+    anySelf.houndBarkT = Math.max(0, (anySelf.houndBarkT ?? 0) - dt);
+    anySelf.houndAttackT = Math.max(0, (anySelf.houndAttackT ?? 0) - dt);
+    anySelf.houndAttackCd = Math.max(0, (anySelf.houndAttackCd ?? 0) - dt);
+    anySelf.houndHerdCd = Math.max(0, (anySelf.houndHerdCd ?? 0) - dt);
+    anySelf.houndWallPitch = 0;
+
     const p = this.scene.nearestPredator(this.img.x, this.img.y);
+    const groundY = 616;
+
+    // 1A. Running 2 distinct steps up a tree trunk before kicking off backward!
+    if (anySelf.houndTreeRun) {
+      anySelf.houndTreeStep = anySelf.houndTreeStep ?? 0;
+      anySelf.houndStepPause = Math.max(0, (anySelf.houndStepPause ?? 0) - dt);
+      anySelf.houndWallPitch = 1.15;
+
+      if (anySelf.houndStepPause <= 0) {
+        const climbSpeed = 240;
+        this.img.y = Math.max(506, this.img.y - climbSpeed * dt);
+        if (anySelf.houndTreeStep === 0 && this.img.y <= 562) {
+          anySelf.houndTreeStep = 1;
+          anySelf.houndStepPause = 0.09;
+          this.scene.burst(this.img.x, this.img.y, 0x92400e, 5);
+        } else if (anySelf.houndTreeStep === 1 && this.img.y <= 508) {
+          anySelf.houndTreeStep = 2;
+          anySelf.houndStepPause = 0.08;
+          this.scene.burst(this.img.x, this.img.y, 0x92400e, 6);
+        }
+      }
+
+      if (anySelf.houndTreeStep >= 2 && anySelf.houndStepPause <= 0) {
+        // Kick off backward from the tree trunk toward the predator (lower, punchier arc)!
+        anySelf.houndTreeRun = false;
+        anySelf.houndTreeStep = 0;
+        anySelf.houndWallPitch = 0;
+        anySelf.houndLeaping = true;
+        anySelf.houndHitDone = false;
+        anySelf.houndAttackT = 0.50;
+        const kickTargetX = p ? Phaser.Math.Clamp(p.spr.x, 110, W - 110) : this.img.x + (anySelf.houndKickDir ?? 1) * 180;
+        const kickTargetY = p ? Phaser.Math.Clamp(p.spr.y, 440, 540) : 480;
+        const tFlight = 0.36;
+        const GRAVITY = 1050;
+        anySelf.houndVx = Phaser.Math.Clamp((kickTargetX - this.img.x) / tFlight, -390, 390);
+        anySelf.houndVy = Math.max(-420, (kickTargetY - this.img.y - 0.5 * GRAVITY * tFlight * tFlight) / tFlight);
+        this.dir = anySelf.houndVx >= 0 ? 1 : -1;
+        this.img.setFlipX(this.dir < 0);
+        this.scene.burst(this.img.x, this.img.y, 0xfbbf24, 8);
+      }
+      return;
+    }
+
+    // 1B. Mid-air Intercept / Back-Kick Leap Physics!
+    if (anySelf.houndLeaping) {
+      const GRAVITY = 1050;
+      anySelf.houndVy = (anySelf.houndVy ?? 0) + GRAVITY * dt;
+      this.img.x = Phaser.Math.Clamp(this.img.x + (anySelf.houndVx ?? 0) * dt, 90, W - 90);
+      this.img.y += anySelf.houndVy * dt;
+
+      if (!anySelf.houndHitDone) {
+        for (const pred of this.scene.predators) {
+          if (pred.dying || pred.gone) continue;
+          if (pred.kind === 'vulture' && pred.vultureState === 'dormant') continue;
+          if (Math.hypot(pred.spr.x - this.img.x, pred.spr.y - (this.img.y - 20)) < 68) {
+            anySelf.houndHitDone = true;
+            anySelf.houndAttackT = 0.35;
+            pred.hit(7, this.img.x, this.img.y);
+            pred.stun = Math.max(pred.stun ?? 0, 1.4);
+            (pred as any).kx = (pred.spr.x >= this.img.x ? 1 : -1) * 165;
+            (pred as any).ky = -260;
+            this.scene.burst(pred.spr.x, pred.spr.y, 0xf97316, 12);
+            this.scene.floatText(this.img.x, this.img.y - 44, '🐾 CHOMP! -7', '#ef4444', '#450a0a');
+            break;
+          }
+        }
+      }
+
+      if (this.img.y >= groundY) {
+        this.img.y = groundY;
+        anySelf.houndLeaping = false;
+        anySelf.houndVx = 0;
+        anySelf.houndVy = 0;
+        this.scene.burst(this.img.x, groundY - 4, 0xd6d3d1, 5);
+      }
+      return;
+    }
+
+    // 2. Attack triggers:
+    //    (a) Low ground hop (natural height: capped at -520 vy)
+    if (p && p.spr.y > 450 && Math.abs(p.spr.x - this.img.x) < 170 && anySelf.houndAttackCd <= 0) {
+      anySelf.houndAttackCd = 2.4;
+      anySelf.houndAttackT = 0.42;
+      anySelf.houndLeaping = true;
+      anySelf.houndHitDone = false;
+      const tFlight = 0.30;
+      const GRAVITY = 1050;
+      const targetY = Math.max(485, p.spr.y + 12);
+      anySelf.houndVx = Phaser.Math.Clamp((p.spr.x - this.img.x) / tFlight, -360, 360);
+      anySelf.houndVy = Math.max(-520, (targetY - this.img.y - 0.5 * GRAVITY * tFlight * tFlight) / tFlight);
+      this.dir = p.spr.x >= this.img.x ? 1 : -1;
+      this.img.setFlipX(this.dir < 0);
+      this.scene.burst(this.img.x, groundY - 6, 0xfbbf24, 6);
+      return;
+    }
+
+    //    (b) Tree-Run + Back-Kick: if predator is near a tree, sprint to the trunk, run up it, and kick off backward!
+    const trees = this.scene.currentLayout?.trees ?? [];
+    if (p && p.spr.y > 250 && anySelf.houndAttackCd <= 0 && trees.length > 0) {
+      let bestTree: any = null;
+      let bestDist = Infinity;
+      for (const tr of trees) {
+        const d = Math.abs(p.spr.x - tr.trunkX);
+        if (d < 340 && d < bestDist) {
+          bestDist = d;
+          bestTree = tr;
+        }
+      }
+      if (bestTree) {
+        const kickDir = p.spr.x >= bestTree.trunkX ? 1 : -1;
+        const mountX = bestTree.trunkX + kickDir * 14;
+        if (Math.abs(this.img.x - mountX) < 18) {
+          anySelf.houndAttackCd = 3.2;
+          anySelf.houndTreeRun = true;
+          anySelf.houndTreeStep = 0;
+          anySelf.houndStepPause = 0;
+          anySelf.houndKickDir = kickDir;
+          this.dir = -kickDir; // face into the trunk while running up it!
+          this.img.setFlipX(this.dir < 0);
+          return;
+        }
+        this.walk(mountX, 175, dt, t);
+        return;
+      }
+    }
+
+    // 3. Shadow the nearest predator from below in alert guard stance (or patrol calmly when clear)
+    const spd = p ? 155 : 48;
+    if (p && anySelf.houndBarkT <= 0) {
+      this.tx = Phaser.Math.Clamp(p.spr.x, 120, W - 120);
+    }
+    if (anySelf.houndBarkT <= 0) {
+      this.walk(this.tx, spd, dt, t);
+      if (!p && Math.abs(this.img.x - this.tx) < 10) {
+        this.tx = Phaser.Math.Between(150, W - 150);
+      }
+    }
+
+    // 4. Shepherd Whistle-Herd: sweep a golden bark wave & pull exposed birds into a tight safe flock opposite the predator!
+    if (p && anySelf.houndHerdCd <= 0) {
+      const exposed = this.scene.birds.filter(
+        (b) => !b.dead && !b.hidden && b.state !== 'tumble' && b.state !== 'tangled'
+      );
+      if (exposed.length > 0) {
+        anySelf.houndHerdCd = 3.6;
+        anySelf.houndBarkT = 0.65;
+        const safeZoneX = p.spr.x < W / 2 ? W - 220 : 220;
+        const safeZoneY = 175;
+
+        // Visible golden bark wave sweeping toward the flock
+        const wave = this.scene.add.circle(this.img.x, this.img.y - 26, 22, 0x000000, 0).setStrokeStyle(4, 0xfbbf24, 0.9).setDepth(16);
+        this.scene.tweens.add({
+          targets: wave,
+          scale: 16,
+          alpha: 0,
+          duration: 550,
+          ease: 'Cubic.easeOut',
+          onComplete: () => wave.destroy(),
+        });
+
+        for (let i = 0; i < exposed.length; i++) {
+          const b = exposed[i];
+          b.leaveSpot();
+          b.state = 'wander';
+          const angle = (i / Math.max(1, exposed.length)) * Math.PI * 2;
+          const r = exposed.length > 1 ? 45 : 0;
+          b.tx = Phaser.Math.Clamp(safeZoneX + Math.cos(angle) * r, 110, W - 110);
+          b.ty = Phaser.Math.Clamp(safeZoneY + Math.sin(angle) * (r * 0.6), 95, 260);
+          (b as any).herdedUntil = this.scene.time.now + 2000;
+          (b as any).guardProtectedUntil = this.scene.time.now + 3600;
+          this.scene.burst(b.spr.x, b.spr.y, 0xfef08a, 4);
+        }
+        this.dir = safeZoneX >= this.img.x ? 1 : -1;
+        this.img.setFlipX(this.dir < 0);
+        this.scene.floatText(this.img.x, this.img.y - 44, '🐕 HERD TO SAFETY!', '#fbbf24', '#78350f');
+      }
+    }
+
+    // 5. Big stun & repel bark on 6s cooldown
     if (p && this.pause <= 0) {
-      this.pause = 10;
+      this.pause = 6;
+      anySelf.houndBarkT = 0.9;
+      this.dir = p.spr.x >= this.img.x ? 1 : -1;
+      this.img.setFlipX(this.dir < 0);
       this.scene.barkAllPredators();
-      this.scene.floatText(this.img.x, this.img.y - 40, 'WOOF! Stunned Predators!', '#f59e0b', '#78350f');
+      for (const pred of this.scene.predators) {
+        if (pred.dying || pred.gone) continue;
+        const pushDir = pred.spr.x >= this.img.x ? 1 : -1;
+        pred.spr.x = Phaser.Math.Clamp(pred.spr.x + pushDir * 65, 80, W - 80);
+        pred.spr.y = Math.max(100, pred.spr.y - 45);
+      }
+      this.scene.floatText(this.img.x, this.img.y - 60, 'WOOF! Stunned Predators!', '#f59e0b', '#78350f');
     } else if (this.pause > 0) {
       this.pause -= dt;
     }
   }
 
   private updateOwl(dt: number, t: number) {
+    const anySelf = this as any;
     this.img.y = this.img.y + Math.sin(t * 0.003) * 0.05;
+
+    const p = this.scene.nearestPredator(this.img.x, this.img.y);
+    if (p) {
+      this.dir = p.spr.x >= this.img.x ? 1 : -1;
+      this.img.setFlipX(this.dir < 0);
+    } else {
+      anySelf.owlScanT = (anySelf.owlScanT ?? 3.0) - dt;
+      if (anySelf.owlScanT <= 0) {
+        anySelf.owlScanT = 3.2;
+        this.dir = -this.dir;
+        this.img.setFlipX(this.dir < 0);
+      }
+    }
+
+    const alert = this.scene.waveWarning || !!p;
+    anySelf.owlRadarT = (anySelf.owlRadarT ?? 1.8) - dt;
+    if (anySelf.owlRadarT <= 0) {
+      anySelf.owlRadarT = alert ? 2.0 : 5.0;
+      const ringColor = this.scene.waveWarning ? 0xfbbf24 : 0x38bdf8;
+      const ring = this.scene.add.circle(this.img.x, this.img.y, 16, 0x000000, 0).setStrokeStyle(3, ringColor, 0.85).setDepth(16);
+      this.scene.tweens.add({
+        targets: ring,
+        scale: alert ? 12 : 6,
+        alpha: 0,
+        duration: 750,
+        ease: 'Cubic.easeOut',
+        onComplete: () => ring.destroy(),
+      });
+    }
   }
 
   private updateFrog(dt: number, t: number) {
+    const anySelf = this as any;
+    if (anySelf.frogBusy) return;
+
+    const perchY: number = anySelf.frogPerchY ?? this.baseY;
     const p = this.scene.nearestPredator(this.img.x, this.img.y);
-    if (p && !(p.kind === 'vulture' && p.vultureState === 'dormant') && p.spr.y > 380 && this.pause <= 0) {
-      this.pause = 3.5;
-      this.img.setFlipX(p.spr.x < this.img.x);
-      // Crouch and spring launch
+    const inFrogRange = p && Math.hypot(p.spr.x - this.img.x, p.spr.y - this.img.y) < 380;
+    if (p && inFrogRange && !(p.kind === 'vulture' && p.vultureState === 'dormant') && this.pause <= 0) {
+      this.pause = 5.0;
+      anySelf.frogBusy = true;
+      const startX = this.img.x;
+      const targetX = Phaser.Math.Clamp(p.spr.x, 80, W - 80);
+      const dir = targetX >= startX ? 1 : -1;
+      const jumpX = Phaser.Math.Clamp(startX + dir * Math.min(75, Math.abs(targetX - startX) * 0.35), 100, W - 100);
+      const apexY = Math.max(95, perchY - 95);
+
+      anySelf.frogDir = dir;
+      anySelf.frogState = 'crouch';
+      this.img.setFlipX(dir < 0);
+
+      // 1. Crouch to load spring legs
       this.scene.tweens.add({
         targets: this.img,
         scaleY: this.baseScaleY * 0.6,
         scaleX: this.baseScaleX * 1.3,
-        duration: 90,
+        duration: 85,
         yoyo: true,
         onComplete: () => {
+          // 2. Leap high into the air!
+          anySelf.frogState = 'leap';
           this.scene.tweens.add({
             targets: this.img,
-            y: p.spr.y,
-            scaleY: this.baseScaleY * 1.35,
-            scaleX: this.baseScaleX * 0.75,
-            duration: 220,
-            yoyo: true,
+            x: jumpX,
+            y: apexY,
+            scaleY: this.baseScaleY * 1.25,
+            scaleX: this.baseScaleX * 0.82,
+            duration: 190,
             ease: 'Quad.easeOut',
-            onYoyo: () => {
-              if (!p.dying && !(p.kind === 'vulture' && p.vultureState === 'dormant')) {
-                p.hit(5, this.img.x, this.img.y);
-                this.scene.floatText(p.spr.x, p.spr.y - 20, 'FROG HEADBUTT! -5', '#22c55e', '#14532d');
-              }
-            },
             onComplete: () => {
-              this.img.y = this.baseY;
-              this.img.setScale(this.baseScaleX, this.baseScaleY);
-              this.scene.burst(this.img.x, this.baseY, 0x86efac, 4);
+              // 3. Snap out elastic pink tongue mid-air!
+              const curTx = Phaser.Math.Clamp(p.spr.x, 80, W - 80);
+              const curTy = Phaser.Math.Clamp(p.spr.y, 80, this.baseY - 15);
+              anySelf.frogDir = curTx >= this.img.x ? 1 : -1;
+              anySelf.frogTongueTx = curTx;
+              anySelf.frogTongueTy = curTy;
+              anySelf.frogTongueExt = 0;
+              anySelf.frogState = 'tongue';
+              this.img.setFlipX(anySelf.frogDir < 0);
+
+              this.scene.tweens.add({
+                targets: anySelf,
+                frogTongueExt: 1,
+                duration: 110,
+                ease: 'Back.easeOut',
+                onComplete: () => {
+                  if (!p.dying && !p.gone && !(p.kind === 'vulture' && p.vultureState === 'dormant')) {
+                    const hitX = p.spr.x;
+                    const hitY = p.spr.y;
+                    const frogDmg = Math.max(3, Math.round(3 * (this.scene.hasSynergy('tactical_recon') ? 1.35 : 1) * this.scene.getPetDamageMult()));
+                    p.hit(frogDmg, this.img.x, this.img.y);
+
+                    // Pure physical knockback + gravity fall (no stun):
+                    // Spiders, snakes, cats, weasels, and active Titan Scarabs pop off & fall to the ground!
+                    // Aerial predators get blasted back into the upper sky!
+                    const kbDir = hitX >= this.img.x ? 1 : -1;
+                    const anyP = p as any;
+                    anyP.frogKnockVx = kbDir * 170;
+                    const isFlyer = p.kind === 'hawk' || p.kind === 'bat' || p.kind === 'crow' || p.kind === 'wyvern';
+                    if (isFlyer) {
+                      anyP.frogKnockVy = -380;
+                      anyP.frogFallT = 0.48;
+                    } else {
+                      anyP.frogKnockVy = -160;
+                      anyP.frogFallT = 0.85;
+                      if (p.kind === 'spider') {
+                        anyP.spiderState = 'ground_scuttle';
+                        anyP.spiderClimbPitch = 0;
+                        anyP.silkLine?.clear();
+                      }
+                      if (p.kind === 'snake') {
+                        anyP.snakeState = 'slither';
+                      }
+                      if (p.kind === 'cat') {
+                        anyP.catLeaping = false;
+                        anyP.catState = 'patrol';
+                        anyP.catJumpCool = 1.2;
+                      }
+                      if (p.kind === 'glutton') anyP.bearClimbingTree = false;
+                      if (p.kind === 'weasel') anyP.weaselState = 'patrol';
+                    }
+
+                    // Punch shockwave ring + burst particles
+                    const ring = this.scene.add.circle(hitX, hitY, 16, 0xfb7185, 0).setDepth(22);
+                    ring.setStrokeStyle(3, 0xfb7185, 0.9);
+                    this.scene.tweens.add({
+                      targets: ring,
+                      scaleX: 2.2,
+                      scaleY: 2.2,
+                      alpha: 0,
+                      duration: 220,
+                      ease: 'Quad.easeOut',
+                      onComplete: () => ring.destroy(),
+                    });
+                    this.scene.burst(hitX, hitY, 0xfb7185, 10);
+                    this.scene.burst(hitX, hitY, 0x4ade80, 6);
+                    this.scene.floatText(hitX, hitY - 22, '💥 TONGUE PUNCH! -3', '#fb7185', '#4c0519');
+                  }
+
+                  // Retract tongue & fall back to grass
+                  this.scene.tweens.add({
+                    targets: anySelf,
+                    frogTongueExt: 0,
+                    duration: 120,
+                    ease: 'Quad.easeIn',
+                    onComplete: () => {
+                      anySelf.frogTongueExt = 0;
+                      anySelf.frogState = 'leap';
+                      const landX = Phaser.Math.Clamp(jumpX + dir * 35, 110, W - 110);
+                      const landY = perchY;
+                      this.scene.tweens.add({
+                        targets: this.img,
+                        x: landX,
+                        y: landY,
+                        scaleY: this.baseScaleY,
+                        scaleX: this.baseScaleX,
+                        duration: 210,
+                        ease: 'Quad.easeIn',
+                        onComplete: () => {
+                          this.img.y = landY;
+                          anySelf.frogPerchY = landY;
+                          this.img.setScale(this.baseScaleX, this.baseScaleY);
+                          this.scene.burst(this.img.x, landY, 0x86efac, 4);
+                          anySelf.frogState = 'idle';
+                          anySelf.frogBusy = false;
+                        },
+                      });
+                    },
+                  });
+                },
+              });
             },
           });
         },
       });
     } else if (this.pause > 0) {
       this.pause -= dt;
+      anySelf.frogState = 'idle';
       // Throat pouch ribbit breathing
       this.img.scaleX = this.baseScaleX * (1 + Math.sin(t * 0.008) * 0.04);
       this.img.scaleY = this.baseScaleY * (1 + Math.sin(t * 0.008) * 0.06);
     } else {
-      // Idle periodic leap across mossy ground
-      this.pause = 2.8 + Math.random() * 2.8;
-      const hopX = Phaser.Math.Between(120, W - 120);
+      // Idle periodic hop: climb onto nearby tree branches or hop along the mossy ground!
+      this.pause = 2.4 + Math.random() * 2.2;
+      anySelf.frogBusy = true;
+      const branchSpots = (this.scene.spots ?? []).filter(
+        (s) => s.y >= 160 && s.y <= this.baseY - 40 && Math.hypot(s.x - this.img.x, s.y - perchY) < 280
+      );
+      let hopX = Phaser.Math.Clamp(
+        this.img.x + Phaser.Math.Between(65, 130) * (Math.random() < 0.5 ? -1 : 1),
+        120,
+        W - 120
+      );
+      let hopY = this.baseY;
+      if (branchSpots.length > 0 && (perchY >= this.baseY - 10 ? Math.random() < 0.65 : Math.random() < 0.72)) {
+        const pick = branchSpots[Math.floor(Math.random() * branchSpots.length)];
+        hopX = pick.x + Phaser.Math.Between(-18, 18);
+        hopY = pick.y - 6;
+      } else if (perchY < this.baseY - 10) {
+        // Hop back down toward the mossy ground
+        hopX = Phaser.Math.Clamp(this.img.x + Phaser.Math.Between(-120, 120), 120, W - 120);
+        hopY = this.baseY;
+      }
       const hopDir = hopX < this.img.x ? -1 : 1;
+      anySelf.frogDir = hopDir;
+      anySelf.frogState = 'crouch';
       this.img.setFlipX(hopDir < 0);
       this.scene.tweens.add({
         targets: this.img,
@@ -3479,19 +8339,35 @@ export class Pet {
         duration: 100,
         yoyo: true,
         onComplete: () => {
+          anySelf.frogState = 'leap';
+          const midX = (this.img.x + hopX) * 0.5;
+          const midY = Math.min(perchY, hopY) - 48;
           this.scene.tweens.add({
             targets: this.img,
-            x: hopX,
-            y: this.baseY - 45,
+            x: midX,
+            y: midY,
             scaleY: this.baseScaleY * 1.25,
             scaleX: this.baseScaleX * 0.8,
-            duration: 220,
-            yoyo: true,
+            duration: 180,
             ease: 'Quad.easeOut',
             onComplete: () => {
-              this.img.y = this.baseY;
-              this.img.setScale(this.baseScaleX, this.baseScaleY);
-              this.scene.burst(this.img.x, this.baseY, 0xb08968, 2);
+              this.scene.tweens.add({
+                targets: this.img,
+                x: hopX,
+                y: hopY,
+                scaleY: this.baseScaleY,
+                scaleX: this.baseScaleX,
+                duration: 180,
+                ease: 'Quad.easeIn',
+                onComplete: () => {
+                  this.img.y = hopY;
+                  anySelf.frogPerchY = hopY;
+                  this.img.setScale(this.baseScaleX, this.baseScaleY);
+                  this.scene.burst(this.img.x, hopY, 0x86efac, 3);
+                  anySelf.frogState = 'idle';
+                  anySelf.frogBusy = false;
+                },
+              });
             },
           });
         },
@@ -3500,43 +8376,283 @@ export class Pet {
   }
 
   private updateHummingbird(dt: number, t: number) {
-    this.img.x += Math.sin(t * 0.006) * 120 * dt;
-    this.img.y = 280 + Math.cos(t * 0.004) * 40;
-    // Bounces falling seeds back upward
+    const anySelf = this as any;
+    if ((anySelf.blowingT ?? 0) > 0) anySelf.blowingT -= dt;
+    // Seek the lowest falling seed that isn't already rising in an updraft
+    let targetFood: any = undefined;
+    let bestY = -1;
     for (const f of this.scene.foods) {
-      if (!f.landed && Phaser.Math.Distance.Between(this.img.x, this.img.y, f.img.x, f.img.y) < 60) {
-        f.img.y = Math.max(120, f.img.y - 120);
-        this.scene.burst(f.img.x, f.img.y, 0x059669, 6);
+      if (!f.landed && !f.eaten && ((f as any).updraftT ?? 0) <= 0 && f.img.y > 170) {
+        if (f.img.y > bestY) {
+          bestY = f.img.y;
+          targetFood = f;
+        }
+      }
+    }
+
+    if (targetFood) {
+      const tx = targetFood.img.x;
+      const ty = Math.min(545, targetFood.img.y + 34);
+      const dx = tx - this.img.x;
+      const dy = ty - this.img.y;
+      const dist = Math.hypot(dx, dy);
+      if (Math.abs(dx) > 4) {
+        this.dir = dx >= 0 ? 1 : -1;
+        this.img.setFlipX(this.dir < 0);
+      }
+      if (dist > 6) {
+        const speed = 380;
+        const step = Math.min(dist, speed * dt);
+        this.img.x += (dx / dist) * step;
+        this.img.y += (dy / dist) * step;
+      }
+      if (Phaser.Math.Distance.Between(this.img.x, this.img.y, targetFood.img.x, targetFood.img.y) < 62) {
+        (targetFood as any).updraftT = 0.78;
+        anySelf.blowingT = 0.55;
+        const gust = this.scene.add.circle(targetFood.img.x, targetFood.img.y + 10, 12, 0x34d399, 0).setDepth(20);
+        gust.setStrokeStyle(3, 0x6ee7b7, 0.85);
+        this.scene.tweens.add({
+          targets: gust,
+          y: targetFood.img.y - 36,
+          scaleX: 2.2,
+          scaleY: 1.4,
+          alpha: 0,
+          duration: 280,
+          ease: 'Quad.easeOut',
+          onComplete: () => gust.destroy(),
+        });
+        this.scene.burst(targetFood.img.x, targetFood.img.y + 8, 0x6ee7b7, 6);
+      }
+    } else {
+      // Real hummingbird behavior: rapid straight-line darts + dead-still hovering!
+      if ((anySelf.hummerHoverT ?? 0) > 0) {
+        anySelf.hummerHoverT -= dt;
+        // Micro-hover stabilization bob
+        this.img.y += Math.sin(t * 0.012) * 8 * dt;
+      } else {
+        if (anySelf.hummerTx === undefined || anySelf.hummerTy === undefined) {
+          // Pick a flower/canopy hover spot
+          const dipToFlower = Math.random() < 0.38;
+          anySelf.hummerTx = Phaser.Math.Between(140, W - 140);
+          anySelf.hummerTy = dipToFlower ? Phaser.Math.Between(525, 575) : Phaser.Math.Between(190, 420);
+        }
+        const dx = anySelf.hummerTx - this.img.x;
+        const dy = anySelf.hummerTy - this.img.y;
+        const dist = Math.hypot(dx, dy);
+        if (Math.abs(dx) > 4) {
+          this.dir = dx >= 0 ? 1 : -1;
+          this.img.setFlipX(this.dir < 0);
+        }
+        if (dist <= 10) {
+          this.img.x = anySelf.hummerTx;
+          this.img.y = anySelf.hummerTy;
+          anySelf.hummerTx = undefined;
+          anySelf.hummerTy = undefined;
+          anySelf.hummerHoverT = 0.9 + Math.random() * 1.3;
+        } else {
+          // Zip rapidly to the next spot and brake sharply
+          const dartSpeed = Math.min(620, Math.max(180, dist * 5.2));
+          const step = Math.min(dist, dartSpeed * dt);
+          this.img.x += (dx / dist) * step;
+          this.img.y += (dy / dist) * step;
+        }
       }
     }
   }
 
   private updateFirefly(dt: number, t: number) {
-    this.img.x += Math.cos(t * 0.003) * 70 * dt;
-    this.img.y += Math.sin(t * 0.004) * 50 * dt;
+    const anySelf = this as any;
+    if ((anySelf.chargingT ?? 0) > 0) anySelf.chargingT -= dt;
+
+    if (!anySelf.fireflyInit) {
+      anySelf.fireflyInit = true;
+      this.timer = 0.8;
+    }
+
     this.timer -= dt;
     if (this.timer <= 0) {
-      this.timer = 16;
-      const b = this.scene.birds.find((bd) => bd.stage >= 2 && !bd.dead);
-      if (b) {
-        this.scene.burst(b.spr.x, b.spr.y, 0xfde047, 10);
-        this.scene.dropCoin(b.spr.x, b.spr.y + 20, 100, 'spark');
-        this.scene.floatText(b.spr.x, b.spr.y - 30, 'Solar Spark! +100c', '#facc15', '#78350f');
+      this.timer = 10.0;
+      const unshielded = this.scene.birds.filter((bd) => !bd.dead && !(bd as any).hidden && !(bd as any).fireflyShield);
+      if (unshielded.length > 0) {
+        anySelf.chargingT = 1.2;
+        const pulseRing = this.scene.add.circle(this.img.x, this.img.y, 24, 0xfde047, 0.16).setDepth(14);
+        pulseRing.setStrokeStyle(3, 0xfde047, 0.85);
+        this.scene.tweens.add({
+          targets: pulseRing,
+          scaleX: 12,
+          scaleY: 12,
+          alpha: 0,
+          duration: 550,
+          ease: 'Quad.easeOut',
+          onComplete: () => pulseRing.destroy(),
+        });
+        for (const b of unshielded) {
+          const anyB = b as any;
+          anyB.fireflyShield = true;
+          anyB.fireflyShieldT = 4.5;
+          if (!anyB.fireflyRing) {
+            const ring = this.scene.add.circle(b.spr.x, b.spr.y, 26, 0xfde047, 0.12).setDepth(14);
+            ring.setStrokeStyle(2.5, 0xfde047, 0.85);
+            anyB.fireflyRing = ring;
+          }
+          this.scene.burst(b.spr.x, b.spr.y, 0xfde047, 8);
+        }
+        this.scene.floatText(this.img.x, this.img.y - 26, '✨ Canopy Light Shield!', '#fde047', '#78350f');
+      }
+    }
+
+    // Roam gracefully all across the aviary canopy so his lantern illuminates the whole scene
+    if (anySelf.fireflyTx === undefined || anySelf.fireflyTy === undefined) {
+      anySelf.fireflyTx = Phaser.Math.Between(140, W - 140);
+      anySelf.fireflyTy = Phaser.Math.Between(140, 500);
+    }
+    const dx = anySelf.fireflyTx - this.img.x;
+    const dy = anySelf.fireflyTy - this.img.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 24) {
+      anySelf.fireflyTx = Phaser.Math.Between(140, W - 140);
+      anySelf.fireflyTy = Phaser.Math.Between(140, 500);
+    } else {
+      const speed = 155;
+      const vx = (dx / dist) * speed;
+      const vy = (dy / dist) * speed + Math.sin(t * 0.006) * 32;
+      this.img.x = Phaser.Math.Clamp(this.img.x + vx * dt, 100, W - 100);
+      this.img.y = Phaser.Math.Clamp(this.img.y + vy * dt, 120, 520);
+      if (Math.abs(vx) > 6) {
+        this.dir = vx >= 0 ? 1 : -1;
+        this.img.setFlipX(this.dir < 0);
       }
     }
   }
 
   private updateFerret(dt: number, t: number) {
+    const anySelf = this as any;
+    if (anySelf.ferretBusy) return;
+    if ((anySelf.ferretCool ?? 0) > 0) anySelf.ferretCool -= dt;
+    const perchY: number = anySelf.ferretPerchY ?? this.baseY;
+
     const p = this.scene.nearestPredator(this.img.x, this.img.y);
     if (p && !(p.kind === 'vulture' && p.vultureState === 'dormant')) {
-      this.walk(p.spr.x, 180, dt, t);
-      if (Phaser.Math.Distance.Between(this.img.x, this.img.y, p.spr.x, p.spr.y) < 50) {
-        p.hit(2, this.img.x, this.img.y);
-        this.scene.floatText(p.spr.x, p.spr.y - 20, 'FERRET BITE! -2', '#f97316', '#7c2d12');
+      const dx = p.spr.x - this.img.x;
+      const dy = p.spr.y - perchY;
+      const horizDist = Math.abs(dx);
+      const canReachFromPerch = horizDist <= 115 && Math.abs(dy) <= 135;
+
+      if (!canReachFromPerch && perchY >= this.baseY - 10) {
+        anySelf.ferretState = 'patrol';
+        this.walk(p.spr.x, 200, dt, t);
+      } else if (canReachFromPerch && (anySelf.ferretCool ?? 0) <= 0) {
+        // Short agile pounce onto nearby predator (within 135px vertical reach)
+        anySelf.ferretBusy = true;
+        anySelf.ferretCool = 2.4;
+        anySelf.ferretState = 'lunge';
+        const targetX = Phaser.Math.Clamp(p.spr.x, 70, W - 70);
+        const targetY = Phaser.Math.Clamp(p.spr.y + 10, Math.max(95, perchY - 135), this.baseY);
+        this.dir = targetX >= this.img.x ? 1 : -1;
+        anySelf.turnToDir = this.dir;
+        this.img.setFlipX(this.dir < 0);
+
+        this.scene.tweens.add({
+          targets: this.img,
+          x: targetX,
+          y: targetY,
+          duration: 210,
+          ease: 'Quad.easeOut',
+          onComplete: () => {
+            anySelf.ferretState = 'bite';
+            if (!p.dying && !p.gone && !(p.kind === 'vulture' && p.vultureState === 'dormant')) {
+              const biteDmg = Math.max(3, Math.round(3 * (this.scene.hasSynergy('shadow_fang') ? 1.3 : 1) * this.scene.getPetDamageMult()));
+              p.hit(biteDmg, this.img.x, this.img.y);
+              this.scene.burst(p.spr.x, p.spr.y, 0xf97316, 8);
+              this.scene.floatText(p.spr.x, p.spr.y - 22, `⚡ FANG BITE! -${biteDmg}`, '#f97316', '#7c2d12');
+            }
+            this.scene.time.delayedCall(140, () => {
+              anySelf.ferretState = 'lunge';
+              const landX = Phaser.Math.Clamp(targetX + (Math.random() < 0.5 ? -35 : 35), 90, W - 90);
+              const landY = perchY;
+              this.scene.tweens.add({
+                targets: this.img,
+                x: landX,
+                y: landY,
+                duration: 220,
+                ease: 'Quad.easeIn',
+                onComplete: () => {
+                  this.img.y = landY;
+                  anySelf.ferretPerchY = landY;
+                  anySelf.ferretState = 'patrol';
+                  anySelf.ferretBusy = false;
+                },
+              });
+            });
+          },
+        });
+      } else if (perchY >= this.baseY - 10) {
+        anySelf.ferretState = 'patrol';
+        this.walk(p.spr.x, 145, dt, t);
       }
     } else {
-      this.walk(this.tx, 60, dt, t);
-      if (Math.abs(this.img.x - this.tx) < 10) this.tx = Phaser.Math.Between(100, W - 100);
+      anySelf.ferretState = 'patrol';
+      if (perchY < this.baseY - 10) {
+        // On a tree branch: pause briefly, then bound to a nearby branch or back to ground
+        anySelf.ferretBranchWait = (anySelf.ferretBranchWait ?? 2.2) - dt;
+        if (anySelf.ferretBranchWait <= 0) {
+          anySelf.ferretBranchWait = 2.0 + Math.random() * 1.8;
+          anySelf.ferretBusy = true;
+          anySelf.ferretState = 'lunge';
+          const branchSpots = (this.scene.spots ?? []).filter(
+            (s) => s.y >= 160 && s.y <= this.baseY - 40 && Math.hypot(s.x - this.img.x, s.y - perchY) < 175 && Math.abs(s.y - perchY) < 120
+          );
+          const toBranch = branchSpots.length > 0 && Math.random() < 0.5;
+          const pick = toBranch ? branchSpots[Math.floor(Math.random() * branchSpots.length)] : undefined;
+          const destX = pick ? pick.x + Phaser.Math.Between(-14, 14) : Phaser.Math.Clamp(this.img.x + Phaser.Math.Between(-95, 95), 120, W - 120);
+          const destY = pick ? pick.y - 4 : this.baseY;
+          this.dir = destX >= this.img.x ? 1 : -1;
+          anySelf.turnToDir = this.dir;
+          this.img.setFlipX(this.dir < 0);
+          this.scene.tweens.add({
+            targets: this.img,
+            x: destX,
+            y: destY,
+            duration: 360,
+            ease: 'Quad.easeInOut',
+            onComplete: () => {
+              this.img.y = destY;
+              anySelf.ferretPerchY = destY;
+              anySelf.ferretState = 'patrol';
+              anySelf.ferretBusy = false;
+            },
+          });
+        }
+      } else if (this.walk(this.tx, 72, dt, t)) {
+        const step = Phaser.Math.Between(70, 160) * (Math.random() < 0.5 ? -1 : 1);
+        this.tx = Phaser.Math.Clamp(this.img.x + step, 120, W - 120);
+        // Chance to scramble up onto a low/nearby tree branch!
+        const branchSpots = (this.scene.spots ?? []).filter(
+          (s) => s.y >= 280 && s.y <= this.baseY - 40 && Math.hypot(s.x - this.img.x, s.y - this.baseY) < 185
+        );
+        if (branchSpots.length > 0 && Math.random() < 0.4) {
+          const pick = branchSpots[Math.floor(Math.random() * branchSpots.length)];
+          anySelf.ferretBusy = true;
+          anySelf.ferretState = 'lunge';
+          anySelf.ferretBranchWait = 2.0 + Math.random() * 1.8;
+          this.dir = pick.x >= this.img.x ? 1 : -1;
+          anySelf.turnToDir = this.dir;
+          this.img.setFlipX(this.dir < 0);
+          this.scene.tweens.add({
+            targets: this.img,
+            x: pick.x,
+            y: pick.y - 4,
+            duration: 360,
+            ease: 'Quad.easeInOut',
+            onComplete: () => {
+              this.img.y = pick.y - 4;
+              anySelf.ferretPerchY = pick.y - 4;
+              anySelf.ferretState = 'patrol';
+              anySelf.ferretBusy = false;
+            },
+          });
+        }
+      }
     }
   }
 
@@ -3556,69 +8672,418 @@ export class Pet {
   }
 
   private updateHen(dt: number, t: number) {
-    if (this.pause > 0) {
-      this.pause -= dt;
-    } else if (this.walk(this.tx, 30, dt, t)) {
-      this.tx = Phaser.Math.Between(150, 760);
-      this.pause = 1 + Math.random() * 2;
+    const anySelf = this as any;
+    const sceneAny = this.scene as any;
+    if ((anySelf.henLayAnimT ?? 0) > 0) {
+      anySelf.henLayAnimT = Math.max(0, anySelf.henLayAnimT - dt);
     }
-    this.timer -= dt;
-    if (this.timer <= 0) {
-      this.timer = this.scene.sandbox ? 42 : 28;
-      this.scene.burst(this.img.x, this.img.y - 30, 0xffd23f, 10);
-      if (this.scene.sandbox) {
-        this.scene.dropGem(this.img.x, this.img.y - 30, 5);
-      } else {
-        this.scene.dropCoin(this.img.x, this.img.y - 30, 250);
+
+    if ((anySelf.henLayAnimT ?? 0) <= 0) {
+      if (this.pause > 0) {
+        this.pause -= dt;
+      } else if (this.walk(this.tx, 36, dt, t)) {
+        this.tx = Phaser.Math.Between(160, 860);
+        this.pause = 0.8 + Math.random() * 1.4;
       }
+    }
+
+    // Active Golden Decoy Egg: forces ALL enemies on the stage to switch targets to the egg, then flash-detonates!
+    if (anySelf.decoyEggActive) {
+      anySelf.decoyEggTimer = (anySelf.decoyEggTimer ?? 0) - dt;
+      const dx = anySelf.decoyEggX ?? this.img.x;
+      const dy = anySelf.decoyEggY ?? 616;
+      sceneAny.activeDecoyEgg = { x: dx, y: dy };
+
+      if (Math.random() < 0.16) {
+        this.scene.burst(dx + Phaser.Math.Between(-18, 18), dy - 18, 0xfde047, 1);
+      }
+
+      let triggerDetonate = false;
+      for (const pr of this.scene.predators) {
+        if (pr.dying || pr.gone || pr.stun > 0) continue;
+        const dist = Phaser.Math.Distance.Between(pr.spr.x, pr.spr.y, dx, dy - 18);
+        if (dist <= 65) {
+          triggerDetonate = true;
+          break;
+        }
+      }
+
+      if (triggerDetonate || anySelf.decoyEggTimer <= 0) {
+        anySelf.decoyEggActive = false;
+        anySelf.decoyEggTimer = 0;
+        sceneAny.activeDecoyEgg = undefined;
+
+        let stunnedCount = 0;
+        for (const pr of this.scene.predators) {
+          if (pr.dying || pr.gone) continue;
+          const dist = Phaser.Math.Distance.Between(pr.spr.x, pr.spr.y, dx, dy);
+          if (dist <= 350) {
+            pr.stun = Math.max(pr.stun, 3.5);
+            pr.hit(5, dx, dy);
+            stunnedCount++;
+          }
+        }
+
+        this.scene.burst(dx, dy - 22, 0xfef08a, 24);
+        this.scene.burst(dx, dy - 22, 0xf59e0b, 18);
+        if (stunnedCount > 0) {
+          this.scene.cameras.main.shake(150, 0.0032);
+          this.scene.floatText(dx, dy - 44, '🥚⚡ GOLDEN DECOY FLASH! STUNNED! +150c', '#fde047', '#451a03');
+        } else {
+          this.scene.floatText(dx, dy - 40, '🥚✨ Golden Decoy Hatched! +150c', '#fde047', '#451a03');
+        }
+
+        if (this.scene.sandbox) {
+          this.scene.dropGem(dx, dy - 24, 3);
+        } else {
+          this.scene.dropCoin(dx, dy - 24, 150);
+        }
+      }
+      return;
+    }
+
+    const hasThreat = this.scene.predators.some((p) => !p.dying && !p.gone);
+    this.timer -= dt * (hasThreat ? 2.6 : 1.0);
+    if (this.timer <= 0) {
+      this.timer = this.scene.sandbox ? 16 : 13;
+      anySelf.henLayAnimT = 0.85;
+      anySelf.decoyEggActive = true;
+      anySelf.decoyEggTimer = 8.5;
+      anySelf.decoyEggX = Phaser.Math.Clamp(this.img.x + (this.img.flipX ? 28 : -28), 140, W - 140);
+      anySelf.decoyEggY = 616;
+      sceneAny.activeDecoyEgg = { x: anySelf.decoyEggX, y: anySelf.decoyEggY };
+      this.scene.burst(anySelf.decoyEggX, 594, 0xffd700, 16);
+      this.scene.floatText(this.img.x, this.img.y - 42, '🐔🥚 Golden Decoy Egg! Enemies Lured!', '#fde047', '#78350f');
     }
   }
 
   private updateRobin(dt: number, t: number) {
-    if (this.pause > 0) {
-      this.pause -= dt;
-    } else if (this.walk(this.tx, 45, dt, t)) {
-      this.tx = Phaser.Math.Between(140, 800);
-      this.pause = 1 + Math.random() * 2;
+    const anySelf = this as any;
+    const sceneAny = this.scene as any;
+    const state: 'fly' | 'perch' | 'sing' = anySelf.robinState ?? 'fly';
+
+    // Helper: pick an open tree branch perch spot (or scenic sky waypoint) so Rusty flies & perches like a real bird!
+    const pickNextRobinSpot = () => {
+      const openBranches = this.scene.spots.filter((s) => !s.nest && !s.bird && s.y >= 170 && s.y <= 510);
+      if (openBranches.length > 0 && Math.random() < 0.78) {
+        const sp = Phaser.Utils.Array.GetRandom(openBranches);
+        this.tx = sp.x;
+        this.wy = sp.y - 2;
+        anySelf.robinTargetBranch = true;
+      } else {
+        this.tx = Phaser.Math.Between(180, W - 180);
+        this.wy = Phaser.Math.Between(180, 410);
+        anySelf.robinTargetBranch = false;
+      }
+    };
+
+    // Helper: inspire all living birds to immediately drop their coin/feather (like Meryl the Mermaid in Insaniquarium!)
+    const triggerMermaidSongDrop = (noteIcon: string) => {
+      let droppedCount = 0;
+      for (const b of this.scene.birds) {
+        if (b.dead || (b as any).hidden || b.stage === 0) continue;
+        b.dropCurrency();
+        this.scene.burst(b.spr.x, b.spr.y - 18, 0xfde047, 5);
+        this.scene.floatText(b.spr.x, b.spr.y - 34, noteIcon, '#fde047', '#7c2d12');
+        droppedCount++;
+      }
+      return droppedCount;
+    };
+
+    if (state === 'sing') {
+      anySelf.robinSingT = Math.max(0, (anySelf.robinSingT ?? 0) - dt);
+      sceneAny.dawnChorusTimer = Math.max(sceneAny.dawnChorusTimer ?? 0, anySelf.robinSingT);
+
+      // If singing in mid-air rather than on a branch, hover gently
+      if (!anySelf.robinOnBranch) {
+        this.img.y = this.wy + Math.sin(t * 0.006) * 5;
+      }
+
+      if (Math.random() < 0.22) {
+        this.scene.burst(
+          this.img.x + Phaser.Math.Between(-18, 18),
+          this.img.y - 24 + Phaser.Math.Between(-10, 6),
+          0xfbbf24,
+          1
+        );
+      }
+
+      // Second wave of Meryl-style synchronized bird drops midway through the song!
+      if (!anySelf.robinWave2Done && anySelf.robinSingT <= 1.65) {
+        anySelf.robinWave2Done = true;
+        triggerMermaidSongDrop('🎶✨');
+        this.scene.burst(this.img.x, this.img.y - 22, 0xf97316, 10);
+      }
+
+      if (anySelf.robinSingT <= 0) {
+        anySelf.robinState = 'fly';
+        anySelf.robinOnBranch = false;
+        pickNextRobinSpot();
+      }
+      return;
     }
+
     this.timer -= dt;
     if (this.timer <= 0) {
-      this.timer = 22 + Math.random() * 6;
-      this.scene.burst(this.img.x, this.img.y - 20, 0xa855f7, 8);
-      this.scene.floatText(this.img.x, this.img.y - 30, '🫐 Wild Elderberry! +35c', '#c084fc', '#3b0764');
-      this.scene.dropCoin(this.img.x, this.img.y - 20, 35);
+      const choirCd = this.scene.hasSynergy('forest_choir') ? 0.8 : 1.0;
+      const choirBonus = this.scene.hasSynergy('forest_choir') ? 1.2 : 1.0;
+      this.timer = (15 + Math.random() * 4) * choirCd;
+      anySelf.robinState = 'sing';
+      anySelf.robinSingT = 3.4;
+      anySelf.robinWave2Done = false;
+      sceneAny.dawnChorusTimer = Math.max(sceneAny.dawnChorusTimer ?? 0, 3.4);
+
+      const count = triggerMermaidSongDrop('🎵💰');
+      this.scene.burst(this.img.x, this.img.y - 22, 0xf97316, 14);
+      this.scene.burst(this.img.x, this.img.y - 22, 0xfde047, 12);
+      const robinCoin = Math.round(35 * choirBonus);
+      const msg =
+        count > 0
+          ? '🎵🌅 DAWN CHORUS! All Birds Drop Coins!'
+          : `🎵🌅 DAWN CHORUS! +${robinCoin}c`;
+      this.scene.floatText(this.img.x, this.img.y - 42, msg, '#fde047', '#7c2d12');
+      this.scene.dropCoin(this.img.x, this.img.y - 18, robinCoin);
+      return;
+    }
+
+    if (state === 'perch') {
+      anySelf.robinPerchT = (anySelf.robinPerchT ?? 2.5) - dt;
+      if (Math.random() < 0.015) {
+        this.img.setFlipX(!this.img.flipX);
+      }
+      if (anySelf.robinPerchT <= 0) {
+        anySelf.robinState = 'fly';
+        anySelf.robinOnBranch = false;
+        pickNextRobinSpot();
+      }
+      return;
+    }
+
+    // 'fly' state: soar smoothly through the canopy from branch to branch
+    const targetY = this.wy + Math.sin(t * 0.0055) * 8;
+    const dx = this.tx - this.img.x;
+    const dy = targetY - this.img.y;
+    const d = Math.hypot(dx, dy);
+    const speed = 150;
+    const desVx = d > 1 ? (dx / d) * speed : 0;
+    const desVy = d > 1 ? (dy / d) * speed : 0;
+    const blend = 1 - Math.exp(-4.5 * dt);
+    anySelf.robinVx = (anySelf.robinVx ?? 0) + (desVx - (anySelf.robinVx ?? 0)) * blend;
+    anySelf.robinVy = (anySelf.robinVy ?? 0) + (desVy - (anySelf.robinVy ?? 0)) * blend;
+    this.img.x += anySelf.robinVx * dt;
+    this.img.y += anySelf.robinVy * dt;
+    if (anySelf.robinVx > 10) this.img.setFlipX(false);
+    else if (anySelf.robinVx < -10) this.img.setFlipX(true);
+
+    if (d < 18) {
+      if (anySelf.robinTargetBranch) {
+        this.img.x = this.tx;
+        this.img.y = this.wy;
+        anySelf.robinVx = 0;
+        anySelf.robinVy = 0;
+        anySelf.robinState = 'perch';
+        anySelf.robinOnBranch = true;
+        anySelf.robinPerchT = 2.4 + Math.random() * 2.2;
+      } else {
+        pickNextRobinSpot();
+      }
     }
   }
 
   private updateOtter(dt: number, t: number) {
-    if (this.pause > 0) {
-      this.pause -= dt;
-    } else if (this.walk(this.tx, 38, dt, t)) {
-      this.tx = Phaser.Math.Between(180, 760);
-      this.pause = 1.2 + Math.random() * 2.5;
+    const anySelf = this as any;
+    const state: 'patrol' | 'suck' | 'holding' | 'release' = anySelf.pelicanState ?? 'patrol';
+    const sheltered: Bird[] = (anySelf.pelicanSheltered ??= []);
+    const sucking: Bird[] = (anySelf.pelicanSucking ??= []);
+
+    const hasPredator = this.scene.predators.some((p) => !p.dying && !p.gone);
+
+    // Smooth, damped soaring flight with gentle glide wave
+    const flyTo = (gx: number, gy: number, speed: number) => {
+      const targetY = gy + Math.sin(t * 0.0022) * 14;
+      const dx = gx - this.img.x;
+      const dy = targetY - this.img.y;
+      const d = Math.hypot(dx, dy);
+      const desiredVx = d > 1 ? (dx / d) * speed : 0;
+      const desiredVy = d > 1 ? (dy / d) * speed : 0;
+      const blend = 1 - Math.exp(-2.8 * dt);
+      anySelf.pelicanVx = (anySelf.pelicanVx ?? 0) + (desiredVx - (anySelf.pelicanVx ?? 0)) * blend;
+      anySelf.pelicanVy = (anySelf.pelicanVy ?? 0) + (desiredVy - (anySelf.pelicanVy ?? 0)) * blend;
+      this.img.x += anySelf.pelicanVx * dt;
+      this.img.y += anySelf.pelicanVy * dt;
+      if (anySelf.pelicanVx > 16) this.img.setFlipX(false);
+      else if (anySelf.pelicanVx < -16) this.img.setFlipX(true);
+      return d < 36;
+    };
+
+    if (state === 'patrol') {
+      if (flyTo(this.tx, this.wy, 78)) {
+        this.tx = Phaser.Math.Between(180, W - 180);
+        this.wy = Phaser.Math.Between(160, 290);
+      }
+
+      if (hasPredator) {
+        const targets = this.scene.birds.filter(
+          (b) => !b.dead && !b.hidden && (b.stage === 0 || b.stage === 1)
+        );
+        if (targets.length > 0) {
+          anySelf.pelicanState = 'suck';
+          anySelf.pelicanPhaseT = 1.65;
+          sucking.length = 0;
+          sucking.push(...targets);
+          this.scene.burst(this.img.x, this.img.y, 0xbae6fd, 10);
+          this.scene.floatText(this.img.x, this.img.y - 42, '🦢 IN THE POUCH!', '#fde047', '#422006');
+        }
+      }
+      return;
     }
-    this.timer -= dt;
-    if (this.timer <= 0) {
-      this.timer = 26 + Math.random() * 6;
-      this.scene.burst(this.img.x, this.img.y - 20, 0x38bdf8, 10);
-      this.scene.floatText(this.img.x, this.img.y - 30, '🫧 River Pearl! +100c', '#38bdf8', '#0c4a6e');
-      this.scene.dropCoin(this.img.x, this.img.y - 20, 100, 'drop_pearl');
+
+    if (state === 'suck') {
+      anySelf.pelicanPhaseT = (anySelf.pelicanPhaseT ?? 0) - dt;
+      const dir = this.img.flipX ? -1 : 1;
+      const beakX = this.img.x + dir * 32;
+      const beakY = this.img.y - 4;
+
+      let remaining = 0;
+      for (let i = sucking.length - 1; i >= 0; i--) {
+        const b = sucking[i];
+        if (b.dead || b.hidden) {
+          sucking.splice(i, 1);
+          continue;
+        }
+        const dx = beakX - b.spr.x;
+        const dy = beakY - b.spr.y;
+        const d = Math.hypot(dx, dy);
+        if (d < 34 || anySelf.pelicanPhaseT <= 0) {
+          b.hidden = true;
+          sheltered.push(b);
+          sucking.splice(i, 1);
+          this.scene.burst(beakX, beakY, 0xfef3c7, 6);
+        } else {
+          remaining++;
+          // Accelerating suction pull straight into Gully's open beak!
+          const pullSpeed = Phaser.Math.Clamp(420 + (1.65 - anySelf.pelicanPhaseT) * 260, 420, 900);
+          b.spr.x += (dx / d) * Math.min(d, pullSpeed * dt);
+          b.spr.y += (dy / d) * Math.min(d, pullSpeed * dt);
+        }
+      }
+
+      if (remaining === 0 || anySelf.pelicanPhaseT <= 0) {
+        anySelf.pelicanState = 'holding';
+        sucking.length = 0;
+      }
+      return;
+    }
+
+    if (state === 'holding') {
+      // Calmly soar in upper-mid sky with plump pouch while predators are active
+      if (flyTo(this.tx, 175 + Math.sin(t * 0.002) * 25, 65)) {
+        this.tx = Phaser.Math.Between(180, W - 180);
+      }
+
+      // Scoop any newly hatched Baby/Mid bird if predators are still around
+      if (hasPredator) {
+        const straggler = this.scene.birds.find(
+          (b) => !b.dead && !b.hidden && (b.stage === 0 || b.stage === 1)
+        );
+        if (straggler) {
+          anySelf.pelicanState = 'suck';
+          anySelf.pelicanPhaseT = 1.1;
+          sucking.push(straggler);
+        }
+        return;
+      }
+
+      // Coast is clear -> open beak & release all sheltered birds!
+      anySelf.pelicanState = 'release';
+      anySelf.pelicanPhaseT = 0.65;
+      const dir = this.img.flipX ? -1 : 1;
+      const beakX = this.img.x + dir * 32;
+      const beakY = this.img.y - 4;
+      for (const b of sheltered) {
+        if (!b.dead) {
+          b.hidden = false;
+          b.spr.setVisible(true);
+          b.spr.x = Phaser.Math.Clamp(beakX + Phaser.Math.Between(-36, 36), 80, W - 80);
+          b.spr.y = Phaser.Math.Clamp(beakY + Phaser.Math.Between(-24, 24), 90, 540);
+          this.scene.burst(b.spr.x, b.spr.y, 0xbae6fd, 6);
+        }
+      }
+      if (sheltered.length > 0) {
+        this.scene.floatText(this.img.x, this.img.y - 42, '🦢 COAST IS CLEAR!', '#38bdf8', '#0c4a6e');
+      }
+      sheltered.length = 0;
+      return;
+    }
+
+    // release
+    anySelf.pelicanPhaseT = (anySelf.pelicanPhaseT ?? 0) - dt;
+    if (anySelf.pelicanPhaseT <= 0) {
+      anySelf.pelicanState = 'patrol';
+      this.tx = Phaser.Math.Between(180, W - 180);
+      this.wy = Phaser.Math.Between(160, 290);
     }
   }
 
   private updateCricket(dt: number, t: number) {
-    if (this.pause > 0) {
-      this.pause -= dt;
-    } else if (this.walk(this.tx, 50, dt, t)) {
-      this.tx = Phaser.Math.Between(150, 780);
-      this.pause = 0.8 + Math.random() * 1.5;
+    const anySelf = this as any;
+    if ((anySelf.cricketPlayT ?? 0) > 0) {
+      anySelf.cricketPlayT -= dt;
+      anySelf.cricketState = 'play';
+      anySelf.cricketHopY = 0;
+      anySelf.noteT = (anySelf.noteT ?? 0) - dt;
+      if (anySelf.noteT <= 0) {
+        anySelf.noteT = 0.35;
+        const note = Math.random() < 0.5 ? '♪' : '♫';
+        this.scene.floatText(
+          this.img.x + Phaser.Math.Between(-16, 16),
+          this.img.y - 26,
+          note,
+          '#bef264',
+          '#1a2e05'
+        );
+      }
+      return;
     }
+
+    if ((anySelf.cricketHopT ?? 0) > 0) {
+      anySelf.cricketHopT -= dt;
+      const dur = 0.42;
+      const p = 1 - Math.max(0, anySelf.cricketHopT) / dur;
+      anySelf.cricketHopY = Math.sin(p * Math.PI) * 32;
+      anySelf.cricketState = 'hop';
+      const hopDir = anySelf.cricketHopDir ?? this.dir;
+      this.img.x = Phaser.Math.Clamp(this.img.x + hopDir * 120 * dt, 140, 820);
+      this.dir = hopDir;
+      this.img.setFlipX(this.dir < 0);
+      if (anySelf.cricketHopT <= 0) {
+        anySelf.cricketHopY = 0;
+        anySelf.cricketState = 'walk';
+      }
+    } else if (this.pause > 0) {
+      this.pause -= dt;
+      anySelf.cricketState = 'walk';
+      anySelf.cricketHopY = 0;
+    } else if (this.walk(this.tx, 58, dt, t)) {
+      this.tx = Phaser.Math.Between(150, 780);
+      this.pause = 0.7 + Math.random() * 1.4;
+      if (Math.random() < 0.35) {
+        anySelf.cricketHopT = 0.42;
+        anySelf.cricketHopDir = this.tx >= this.img.x ? 1 : -1;
+      }
+    } else {
+      anySelf.cricketState = 'walk';
+      anySelf.cricketHopY = 0;
+    }
+
     this.timer -= dt;
     if (this.timer <= 0) {
       this.timer = 5;
+      anySelf.cricketPlayT = 1.4;
+      anySelf.noteT = 0;
       let calmed = false;
       for (const b of this.scene.birds) {
-        if (!b.dead && b.fullness < 40) {
+        if (!b.dead && b.fullness < 45) {
           b.fullness = Math.min(100, b.fullness + 20);
           this.scene.burst(b.spr.x, b.spr.y - 12, 0xa3e635, 4);
           calmed = true;
@@ -3631,61 +9096,335 @@ export class Pet {
   }
 
   private updateDragonfly(dt: number, t: number) {
-    this.wy = 180 + Math.sin(t * 0.003) * 50;
-    this.img.y = this.wy;
-    const p = this.scene.nearestPredator(this.img.x, this.img.y);
-    if (p && !(p.kind === 'vulture' && p.vultureState === 'dormant')) {
-      const dx = p.spr.x - this.img.x;
-      const dy = p.spr.y - this.img.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 5) {
-        this.img.x += (dx / dist) * 220 * dt;
-        this.img.setFlipX(dx < 0);
+    const anySelf = this as any;
+    anySelf.dfCd = Math.max(0, (anySelf.dfCd ?? 0) - dt);
+    anySelf.dfPause = Math.max(0, (anySelf.dfPause ?? 0) - dt);
+    anySelf.dfBuzzAngle = (anySelf.dfBuzzAngle ?? 0) + dt * 5.8;
+
+    let activeEnemy: Predator | undefined;
+    let bestEnemyDist = Infinity;
+    for (const pr of this.scene.predators) {
+      if (pr.dying || pr.gone) continue;
+      if (pr.kind === 'vulture' && pr.vultureState === 'dormant') continue;
+      const d = Phaser.Math.Distance.Between(this.img.x, this.img.y, pr.spr.x, pr.spr.y);
+      if (d < bestEnemyDist) {
+        bestEnemyDist = d;
+        activeEnemy = pr;
       }
-      if (dist < 45) {
-        p.hit(2, this.img.x, this.img.y);
-        this.scene.burst(p.spr.x, p.spr.y, 0x06b6d4, 10);
-        this.scene.floatText(p.spr.x, p.spr.y - 20, '⚡ DRAGONFLY STRIKE! -2', '#22d3ee', '#083344');
-        this.tx = Phaser.Math.Between(100, W - 100);
-      }
-    } else {
-      const dx = this.tx - this.img.x;
-      if (Math.abs(dx) < 15) {
-        this.tx = Phaser.Math.Between(120, W - 120);
+    }
+    anySelf.dfDashing = Boolean(activeEnemy);
+
+    if (activeEnemy) {
+      if (anySelf.dfCd <= 0) {
+        // Strike ready: hyper-dash straight through the predator!
+        const dx = activeEnemy.spr.x - this.img.x;
+        const dy = activeEnemy.spr.y - this.img.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 4) {
+          const step = Math.min(dist, 620 * dt);
+          this.img.x += (dx / dist) * step;
+          this.img.y += (dy / dist) * step;
+          if (Math.abs(dx) > 4) this.dir = dx >= 0 ? 1 : -1;
+        }
+        if (dist < 42) {
+          const strikeDmg = Math.max(2, Math.round(2 * (this.scene.hasSynergy('canopy_air_force') ? 1.25 : 1) * this.scene.getPetDamageMult()));
+          activeEnemy.hit(strikeDmg, this.img.x, this.img.y);
+          activeEnemy.stun = Math.max(activeEnemy.stun, 0.2);
+          this.scene.burst(activeEnemy.spr.x, activeEnemy.spr.y, 0xf97316, 14);
+          this.scene.floatText(activeEnemy.spr.x, activeEnemy.spr.y - 24, `🔥 SONIC STRIKE! -${strikeDmg}`, '#fef08a', '#991b1b');
+          anySelf.dfCd = 3.2;
+        }
       } else {
-        const dir = Math.sign(dx);
-        this.img.x += dir * 140 * dt;
-        this.img.setFlipX(dir < 0);
+        // Cooldown: buzz aggressively in a tight orbit around the predator until it dies
+        const ang = anySelf.dfBuzzAngle;
+        const orbitX = Phaser.Math.Clamp(activeEnemy.spr.x + Math.cos(ang) * 95, 80, W - 80);
+        const orbitY = Phaser.Math.Clamp(activeEnemy.spr.y + Math.sin(ang * 1.5) * 58 - 25, 110, 560);
+        const dx = orbitX - this.img.x;
+        const dy = orbitY - this.img.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 3) {
+          const step = Math.min(dist, 390 * dt);
+          this.img.x += (dx / dist) * step;
+          this.img.y += (dy / dist) * step;
+          if (Math.abs(dx) > 4) this.dir = dx >= 0 ? 1 : -1;
+        }
       }
+      return;
+    }
+
+    if (anySelf.dfPause > 0) {
+      this.img.y += Math.sin(t * 0.012) * 0.4;
+      return;
+    }
+
+    const goalX = this.tx || 400;
+    const goalY = this.wy || 190;
+    const dx = goalX - this.img.x;
+    const dy = goalY - this.img.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 18) {
+      anySelf.dfPause = Phaser.Math.FloatBetween(0.25, 0.55);
+      this.tx = Phaser.Math.Between(120, W - 120);
+      this.wy = Phaser.Math.Between(140, 300);
+    } else {
+      const step = Math.min(dist, 220 * dt);
+      this.img.x += (dx / dist) * step;
+      this.img.y += (dy / dist) * step + Math.sin(t * 0.008) * 0.3;
+      if (Math.abs(dx) > 6) this.dir = dx >= 0 ? 1 : -1;
     }
   }
 
   private updatePhoenixChick(dt: number, t: number) {
-    this.walk(this.tx, 35, dt, t);
-    if (Math.abs(this.img.x - this.tx) < 10) this.tx = Phaser.Math.Between(100, W - 100);
-    // Revives any bird starving to death
-    for (const b of this.scene.birds) {
-      if (b.fullness <= 1 && !b.dead) {
-        b.fullness = 60;
-        this.scene.burst(b.spr.x, b.spr.y, 0xf97316, 18);
-        this.scene.floatText(b.spr.x, b.spr.y - 40, 'PHOENIX REVIVAL!', '#facc15', '#b91c1c');
-        break;
+    const anySelf = this as any;
+    anySelf.phoenixCd = Math.max(0, (anySelf.phoenixCd ?? 0) - dt);
+    anySelf.phoenixCastTimer = Math.max(0, (anySelf.phoenixCastTimer ?? 0) - dt);
+    anySelf.phoenixOrbit = (anySelf.phoenixOrbit ?? 0) + dt * 0.72;
+
+    // Only revives fallen/starved birds in dyingBirds (balanced like Insaniquarium's Angie)
+    const fallen = anySelf.phoenixCd <= 0 ? this.scene.dyingBirds.find((db) => db.spr?.scene) : undefined;
+
+    let goalX: number;
+    let goalY: number;
+    let speed = 105;
+
+    if (fallen && fallen.spr) {
+      goalX = fallen.spr.x;
+      goalY = Math.max(170, fallen.spr.y - 42);
+      speed = 165;
+    } else {
+      // Graceful figure-8 / sweeping celestial glide across the upper sky
+      const a = anySelf.phoenixOrbit;
+      goalX = W * 0.5 + Math.sin(a) * 360;
+      goalY = 235 + Math.sin(a * 2) * 52;
+    }
+
+    const dx = goalX - this.img.x;
+    const dy = goalY - this.img.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 3) {
+      const step = Math.min(dist, speed * dt);
+      this.img.x += (dx / dist) * step;
+      this.img.y += (dy / dist) * step;
+      if (Math.abs(dx) > 5) this.dir = dx >= 0 ? 1 : -1;
+    }
+
+    // Cast Solar Revival when swooping over a fallen bird
+    if (anySelf.phoenixCd <= 0 && fallen && fallen.spr && dist < 80) {
+      anySelf.phoenixCd = this.scene.hasSynergy('solar_guardians') ? 9.0 : 12.0;
+      anySelf.phoenixCastTimer = 1.1;
+      this.scene.dyingBirds = this.scene.dyingBirds.filter((o) => o !== fallen);
+      fallen.dead = false;
+      fallen.fullness = 45;
+      fallen.groundTimer = 0;
+      fallen.tumbleVx = 0;
+      fallen.tumbleVy = 0;
+      fallen.tumbleRot = 0;
+      fallen.spr.y = Math.min(fallen.spr.y - 110, 380);
+      fallen.spr.rotation = 0;
+      fallen.spr.setAlpha(1);
+      fallen.state = 'wander';
+      fallen.tx = Phaser.Math.Clamp(fallen.spr.x + Phaser.Math.Between(-90, 90), 120, W - 120);
+      fallen.ty = Phaser.Math.Between(180, 340);
+      if (!fallen.shadow?.scene) {
+        const shImg = this.scene.add.image(0, 0, 'shadow').setScale(0.55, 0.22).setAlpha(0.28);
+        fallen.shadow = this.scene.add.container(fallen.spr.x, 620, [shImg]).setDepth(1);
       }
+      this.scene.birds.push(fallen);
+      this.scene.burst(fallen.spr.x, fallen.spr.y, 0xfacc15, 22);
+      this.scene.floatText(fallen.spr.x, fallen.spr.y - 42, '🔥 SOLAR REVIVAL!', '#fef08a', '#ea580c');
+      this.scene.toast('🔥 Asher revived a fallen bird with Holy Embers!');
     }
   }
 
   private updateChameleon(dt: number, t: number) {
-    this.img.y = 480 + Math.sin(t * 0.003) * 2;
+    const anySelf = this as any;
+    if (!anySelf.kitsuneState) {
+      anySelf.kitsuneState = 'roam';
+      anySelf.kitsunePhaseT = 0;
+      anySelf.kitsuneHopPhase = 0;
+    }
+
+    // Pick a purposeful target: curious about a nearby coin, predator, or meadow flower patch
+    const pickTarget = () => {
+      const coins = this.scene.coinList.filter((c) => !c.collected && c.img.y > 460);
+      if (coins.length > 0 && Math.random() < 0.65) {
+        const c = coins[Phaser.Math.Between(0, coins.length - 1)];
+        return Phaser.Math.Clamp(c.img.x + Phaser.Math.Between(-35, 35), 180, 1020);
+      }
+      const groundPred = this.scene.predators.find((pr) => !pr.dying && pr.spr.y > 480);
+      if (groundPred && Math.random() < 0.5) {
+        // Approach curiously while keeping a safe distance
+        const offset = groundPred.spr.x < this.img.x ? 110 : -110;
+        return Phaser.Math.Clamp(groundPred.spr.x + offset, 180, 1020);
+      }
+      return Phaser.Math.Between(180, 1020);
+    };
+
+    anySelf.kitsunePhaseT = (anySelf.kitsunePhaseT ?? 0) + dt;
+
+    if (anySelf.kitsuneState === 'pounce') {
+      const dur = 0.46;
+      const p = Math.min(1, anySelf.kitsunePhaseT / dur);
+      this.img.x = Phaser.Math.Linear(anySelf.pounceStartX, anySelf.pounceEndX, p);
+      this.img.y = this.baseY - Math.sin(p * Math.PI) * 58;
+      if (p >= 1) {
+        this.img.y = this.baseY;
+        this.scene.burst(this.img.x, this.baseY - 6, 0x5eead4, 5);
+        anySelf.kitsuneState = Math.random() < 0.5 ? 'sit' : 'roam';
+        anySelf.kitsunePhaseT = 0;
+        this.timer = Phaser.Math.FloatBetween(1.2, 2.4);
+        this.tx = pickTarget();
+      }
+      return;
+    }
+
+    if (anySelf.kitsuneState === 'sniff') {
+      this.img.y = this.baseY;
+      if (anySelf.kitsunePhaseT >= 1.25) {
+        // Fox pounce forward toward a spot after sniffing!
+        const jumpDir = this.dir || (Math.random() < 0.5 ? 1 : -1);
+        anySelf.pounceStartX = this.img.x;
+        anySelf.pounceEndX = Phaser.Math.Clamp(this.img.x + jumpDir * Phaser.Math.Between(75, 130), 180, 1020);
+        this.dir = anySelf.pounceEndX >= anySelf.pounceStartX ? 1 : -1;
+        anySelf.kitsuneState = 'pounce';
+        anySelf.kitsunePhaseT = 0;
+      }
+      return;
+    }
+
+    if (anySelf.kitsuneState === 'sit') {
+      this.img.y = this.baseY;
+      this.timer -= dt;
+      if (this.timer <= 0) {
+        anySelf.kitsuneState = 'roam';
+        anySelf.kitsunePhaseT = 0;
+        this.tx = pickTarget();
+      }
+      return;
+    }
+
+    // 'roam': trot with light, playful fox hops
+    const arrived = this.walk(this.tx, 105, dt, t);
+    if (!arrived) {
+      anySelf.kitsuneHopPhase = (anySelf.kitsuneHopPhase ?? 0) + dt * 7.5;
+      this.img.y = this.baseY - Math.abs(Math.sin(anySelf.kitsuneHopPhase)) * 18;
+    } else {
+      this.img.y = this.baseY;
+      anySelf.kitsuneState = Math.random() < 0.55 ? 'sniff' : 'sit';
+      anySelf.kitsunePhaseT = 0;
+      this.timer = Phaser.Math.FloatBetween(1.4, 2.6);
+    }
   }
 
   private updateSinger(dt: number, t: number) {
-    this.timer -= dt;
+    const anySelf = this as any;
     const f = this.flyer;
-    if (!f) return;
-    f.spr.y += Math.sin(t * 0.003) * 0.05;
-    if (this.timer <= 0) {
-      this.timer = 32;
-      this.scene.sing(f.spr.x, f.spr.y);
+    const posObj = f ? f.spr : this.img;
+    if (!posObj) return;
+
+    // Attach Mother Koala & Baby Joey anywhere on the tree TRUNK if morphed via Echo!
+    if (!anySelf.koalaAttached) {
+      anySelf.koalaAttached = true;
+      const trees = this.scene.currentLayout?.trees ?? [];
+      const tr = trees.length > 0 ? Phaser.Utils.Array.GetRandom(trees) : undefined;
+      const tx = tr?.trunkX ?? 600;
+      const minY = Math.max(235, (tr?.topY ?? 180) + 50);
+      const maxY = Math.min(545, (tr?.trunkY ?? 622) - 70);
+      const angle = Phaser.Math.FloatBetween(-0.85, 0.85);
+      this.tx = Phaser.Math.Clamp(tx + Math.sin(angle) * 34, 90, W - 90);
+      this.wy = Phaser.Math.Between(minY, maxY);
+      anySelf.koalaTrunkAngle = angle;
+      anySelf.koalaTrunkSide = angle >= 0 ? 1 : -1;
+      anySelf.koalaTargetY = this.wy;
+      anySelf.koalaBabyState = 'awake';
+      anySelf.koalaPhaseDur = 3.5;
+      anySelf.koalaPhaseT = 3.5;
+    }
+
+    const babyState: 'awake' | 'singing' | 'sleeping' = anySelf.koalaBabyState ?? 'awake';
+    anySelf.koalaPhaseT = (anySelf.koalaPhaseT ?? 3.5) - dt;
+
+    posObj.x = this.tx;
+    posObj.y = this.wy;
+    if (this.img && this.img !== posObj) {
+      this.img.setPosition(posObj.x, posObj.y);
+    }
+
+    if (babyState === 'awake') {
+      anySelf.sirenAriaT = 0;
+      if (anySelf.koalaPhaseT <= 0) {
+        // Baby has been awake for a few seconds -> Mother Koala starts singing her lullaby!
+        anySelf.koalaBabyState = 'singing';
+        anySelf.koalaPhaseDur = 3.6;
+        anySelf.koalaPhaseT = 3.6;
+        anySelf.sirenAriaT = 3.6;
+        anySelf.koalaNoteT = 0;
+        this.scene.burst(posObj.x, posObj.y - 16, 0xf0abfc, 8);
+        this.scene.floatText(posObj.x, posObj.y - 42, '🐨🎵 Mama sings a lullaby...', '#f0abfc', '#4a044e');
+      }
+      return;
+    }
+
+    if (babyState === 'singing') {
+      anySelf.sirenAriaT = Math.max(0.1, anySelf.koalaPhaseT);
+      anySelf.koalaNoteT = (anySelf.koalaNoteT ?? 0) - dt;
+      if (anySelf.koalaNoteT <= 0) {
+        anySelf.koalaNoteT = 0.65;
+        const note = Math.random() < 0.5 ? '♪' : '♫';
+        this.scene.floatText(
+          posObj.x + Phaser.Math.Between(-16, 16),
+          posObj.y - 30,
+          note,
+          '#f0abfc',
+          '#4a044e'
+        );
+      }
+
+      if (anySelf.koalaPhaseT <= 0) {
+        // Lullaby finished -> Baby Koala falls fast asleep for 9.5 seconds!
+        anySelf.koalaBabyState = 'sleeping';
+        anySelf.koalaPhaseDur = 9.5;
+        anySelf.koalaPhaseT = 9.5; // 3.5s awake + 3.6s singing + 9.5s sleeping = ~16.6s Meryl cycle!
+        anySelf.sirenAriaT = 0;
+        anySelf.koalaZzzT = 1.6;
+
+        // If a predator is near her tree, the lullaby also makes that 1 predator drowsy for 2s
+        let nearestPred: Predator | undefined;
+        let bestDist = 340;
+        for (const pr of this.scene.predators) {
+          if (pr.dying || pr.gone || pr.stun > 0) continue;
+          const d = Phaser.Math.Distance.Between(posObj.x, posObj.y, pr.spr.x, pr.spr.y);
+          if (d < bestDist) {
+            bestDist = d;
+            nearestPred = pr;
+          }
+        }
+        if (nearestPred) {
+          nearestPred.stun = Math.max(nearestPred.stun, 2.0);
+          this.scene.floatText(nearestPred.spr.x, nearestPred.spr.y - 32, '💤 Drowsy! (2s)', '#f0abfc', '#4a044e');
+        }
+
+        this.scene.burst(posObj.x, posObj.y - 12, 0xbae6fd, 8);
+        this.scene.floatText(posObj.x, posObj.y - 40, '🐨💤 Baby Koala fell asleep! +25c', '#bae6fd', '#0c4a6e');
+        this.scene.dropCoin(posObj.x, posObj.y + 10, 25);
+      }
+      return;
+    }
+
+    // 'sleeping' state: Baby Koala sleeps peacefully in Mama's arms for 9.5 seconds
+    anySelf.sirenAriaT = 0;
+    anySelf.koalaZzzT = (anySelf.koalaZzzT ?? 2.0) - dt;
+    if (anySelf.koalaZzzT <= 0) {
+      anySelf.koalaZzzT = 2.4;
+      this.scene.floatText(posObj.x, posObj.y - 26, '💤', '#bae6fd', '#0f172a');
+    }
+
+    if (anySelf.koalaPhaseT <= 0) {
+      // Baby Koala wakes up again!
+      anySelf.koalaBabyState = 'awake';
+      anySelf.koalaPhaseDur = 3.5;
+      anySelf.koalaPhaseT = 3.5;
+      this.scene.floatText(posObj.x, posObj.y - 38, '🐨👀 *yawn!* Baby woke up!', '#fef08a', '#451a03');
     }
   }
 }
@@ -3702,6 +9441,8 @@ export class SugarGlider {
   ty = 0;
   dir = 1;
   stateTimer = 2.0;
+  trunkWalkVy = 0;
+  trunkWalkTimer = 0;
   fullness = 100;
   seekingNectar?: Coin;
 
@@ -3755,14 +9496,37 @@ export class SugarGlider {
       }
     }
 
-    // Pick a destination that is safely on a tree and not right under current position
-    const candidates = validTargets.filter((t) => Phaser.Math.Distance.Between(this.spr.x, this.spr.y, t.x, t.y) > 90);
-    const target = candidates.length > 0
-      ? Phaser.Utils.Array.GetRandom(candidates)
-      : validTargets.length > 0
-      ? Phaser.Utils.Array.GetRandom(validTargets)
-      : { x: 260, y: 300 };
+    // Only glide downward (higher y = lower on screen)
+    const lowerCandidates = validTargets.filter(
+      (t) => t.y > this.spr.y + 18 && Phaser.Math.Distance.Between(this.spr.x, this.spr.y, t.x, t.y) > 70
+    );
 
+    if (lowerCandidates.length === 0) {
+      // If on a trunk and already low, climb upward instead of gliding up!
+      const onTrunk = trees.some((tr) => Math.abs(this.spr.x - tr.trunkX) < 42);
+      if (onTrunk && this.spr.y > 240) {
+        this.state = 'perch';
+        this.stateTimer = 1.8 + Math.random() * 1.4;
+        this.trunkWalkVy = -58;
+        this.trunkWalkTimer = this.stateTimer;
+        this.body.setTexture('sugar_glider_perch');
+        this.flip.rotation = 0;
+        return;
+      }
+      // Otherwise glide down to a low trunk point near the bottom of a tree
+      const fallbackTr = trees.length > 0 ? Phaser.Utils.Array.GetRandom(trees) : null;
+      const fallbackX = fallbackTr
+        ? fallbackTr.trunkX + (fallbackTr.trunkX < W / 2 ? 22 : -22)
+        : 260;
+      this.tx = fallbackX;
+      this.ty = Math.max(this.spr.y + 30, 430);
+      this.state = 'glide';
+      this.stateTimer = 5.0;
+      this.body.setTexture('sugar_glider_glide');
+      return;
+    }
+
+    const target = Phaser.Utils.Array.GetRandom(lowerCandidates);
     this.tx = target.x;
     this.ty = target.y;
     this.state = 'glide';
@@ -3791,6 +9555,23 @@ export class SugarGlider {
     if (this.state === 'perch') {
       this.stateTimer -= dt;
       this.body.y = Math.sin(t * 0.007) * 1.5;
+
+      // Scamper up/down the trunk when perched on a tree trunk
+      const trees = this.scene.currentLayout?.trees ?? [];
+      const onTrunk = trees.some((tr) => Math.abs(this.spr.x - tr.trunkX) < 42);
+      if (onTrunk) {
+        this.trunkWalkTimer -= dt;
+        if (this.trunkWalkTimer <= 0) {
+          this.trunkWalkTimer = 0.7 + Math.random() * 1.1;
+          if (this.spr.y < 245) this.trunkWalkVy = 36;
+          else if (this.spr.y > 430) this.trunkWalkVy = -36;
+          else this.trunkWalkVy = Math.random() < 0.25 ? 0 : (Math.random() < 0.5 ? -36 : 36);
+        }
+        this.spr.y = Phaser.Math.Clamp(this.spr.y + this.trunkWalkVy * dt, 220, 455);
+      } else {
+        this.trunkWalkVy = 0;
+      }
+
       if (this.fullness < 35 && Math.random() < 0.015) {
         this.scene.floatText(this.spr.x, this.spr.y - 25, '🐿️ *craves nectar*', '#fbbf24', '#451a03');
       }
@@ -3798,6 +9579,7 @@ export class SugarGlider {
         this.chooseNextSpot();
       }
     } else if (this.state === 'glide') {
+      this.stateTimer -= dt;
       const dx = this.tx - this.spr.x;
       const dy = this.ty - this.spr.y;
       const dist = Math.hypot(dx, dy);
@@ -3820,17 +9602,29 @@ export class SugarGlider {
         return;
       }
 
-      if (dist <= step || dist < 14) {
-        this.spr.x = this.tx;
-        this.spr.y = this.ty;
+      // Catch onto a tree trunk if gliding head-in into one (after clearing launch trunk)
+      const trees = this.scene.currentLayout?.trees ?? [];
+      const hitTrunk =
+        !this.seekingNectar &&
+        this.stateTimer < 4.65 &&
+        this.spr.y >= 220 &&
+        this.spr.y <= 460 &&
+        trees.some((tr) => Math.abs(this.spr.x - tr.trunkX) < 28);
+
+      if (dist <= step || dist < 14 || hitTrunk || this.stateTimer <= 0) {
+        if (!hitTrunk) {
+          this.spr.x = this.tx;
+          this.spr.y = this.ty;
+        }
         this.state = 'perch';
         this.stateTimer = 2.5 + Math.random() * 3.5;
+        this.trunkWalkTimer = 0;
         this.body.setTexture('sugar_glider_perch');
         this.flip.rotation = 0;
         this.seekingNectar = undefined;
       } else {
         this.spr.x += (dx / dist) * step;
-        this.spr.y += (dy / dist) * step + Math.sin(t * 0.008) * 0.5;
+        this.spr.y += (dy / dist) * step + Math.sin(t * 0.008) * 0.4;
       }
     }
 
@@ -3862,15 +9656,19 @@ export class CinderGecko {
   shadow: Phaser.GameObjects.Image;
   flip: Phaser.GameObjects.Container;
   tongueGfx: Phaser.GameObjects.Graphics;
-  state: 'perch' | 'crawl' | 'strike' = 'perch';
+  state: 'perch' | 'crawl' | 'strike' | 'fall' = 'fall';
   tx = 0;
   ty = 0;
+  vy = 0;
   dir = 1;
   stateTimer = 2.0;
   huntTimer = 1.5;
   strikeTimer = 0;
   targetChick?: Bird;
   chewingTimer = 0;
+  pathQueue: { x: number; y: number }[] = [];
+  scurryPauseTimer = 0;
+  scurryBurstTimer = 0.4;
 
   constructor(scene: AviaryScene, x: number, y: number) {
     this.scene = scene;
@@ -3899,22 +9697,37 @@ export class CinderGecko {
       });
     });
 
-    this.chooseNextSpot();
+    this.state = 'fall';
+    this.vy = 0;
+  }
+
+  private nearestTree(x: number) {
+    const trees = this.scene.currentLayout?.trees ?? [];
+    let best = trees[0];
+    let bestD = Infinity;
+    for (const tr of trees) {
+      const d = Math.abs(tr.trunkX - x);
+      if (d < bestD) {
+        bestD = d;
+        best = tr;
+      }
+    }
+    return best;
   }
 
   chooseNextSpot() {
     const validTargets: { x: number; y: number }[] = [];
     for (const sp of this.scene.spots) {
       validTargets.push({
-        x: sp.x + (Math.random() - 0.5) * 20,
+        x: sp.x + (Math.random() - 0.5) * 16,
         y: sp.y - (sp.nest ? 12 : 8),
       });
     }
     const trees = this.scene.currentLayout?.trees ?? [];
     for (const tr of trees) {
-      for (const yOffset of [240, 310, 390, 460]) {
+      for (const yOffset of [240, 310, 390, 470]) {
         validTargets.push({
-          x: tr.trunkX + (tr.trunkX < W / 2 ? 24 : -24),
+          x: tr.trunkX + (tr.trunkX < W / 2 ? 22 : -22),
           y: yOffset,
         });
       }
@@ -3924,12 +9737,45 @@ export class CinderGecko {
       ? Phaser.Utils.Array.GetRandom(candidates)
       : validTargets.length > 0
       ? Phaser.Utils.Array.GetRandom(validTargets)
-      : { x: 260, y: 320 };
+      : { x: Phaser.Math.Between(140, W - 140), y: 595 };
 
-    this.tx = target.x;
-    this.ty = target.y;
+    // Build a surface-bound waypoint path (branch -> trunk -> ground -> target trunk -> target branch)
+    const groundY = 595;
+    const curTree = this.nearestTree(this.spr.x);
+    const dstTree = this.nearestTree(target.x);
+    const waypoints: { x: number; y: number }[] = [];
+
+    if (curTree && dstTree) {
+      const curTrunkX = curTree.trunkX + (curTree.trunkX < W / 2 ? 22 : -22);
+      const dstTrunkX = dstTree.trunkX + (dstTree.trunkX < W / 2 ? 22 : -22);
+      if (curTree === dstTree) {
+        if (Math.abs(this.spr.x - curTrunkX) > 28) {
+          waypoints.push({ x: curTrunkX, y: this.spr.y });
+        }
+        waypoints.push({ x: curTrunkX, y: target.y });
+      } else {
+        if (this.spr.y < groundY - 25) {
+          if (Math.abs(this.spr.x - curTrunkX) > 28) {
+            waypoints.push({ x: curTrunkX, y: this.spr.y });
+          }
+          waypoints.push({ x: curTrunkX, y: groundY });
+        }
+        waypoints.push({ x: dstTrunkX, y: groundY });
+        if (target.y < groundY - 25) {
+          waypoints.push({ x: dstTrunkX, y: target.y });
+        }
+      }
+    }
+    waypoints.push(target);
+
+    this.pathQueue = waypoints;
+    const first = this.pathQueue.shift()!;
+    this.tx = first.x;
+    this.ty = first.y;
     this.state = 'crawl';
-    this.stateTimer = 5.0;
+    this.stateTimer = 8.0;
+    this.scurryBurstTimer = 0.35 + Math.random() * 0.35;
+    this.scurryPauseTimer = 0;
     this.body.setTexture('cinder_gecko_crawl');
   }
 
@@ -3938,7 +9784,12 @@ export class CinderGecko {
     let bd = 280; // Extended tongue strike range!
     for (const b of this.scene.birds) {
       if (b.dead || b.stage !== 0 || b.isBreeder) continue;
-      const d = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, b.spr.x, b.spr.y);
+      const dx = b.spr.x - this.spr.x;
+      const dy = b.spr.y - this.spr.y;
+      // Require forward line-of-sight cone (unless practically right in front of snout)
+      if (dx * this.dir < -10) continue;
+      if (Math.abs(dy) > Math.max(75, Math.abs(dx) * 1.15)) continue;
+      const d = Math.hypot(dx, dy);
       if (d < bd) {
         bd = d;
         best = b;
@@ -4039,6 +9890,26 @@ export class CinderGecko {
       return;
     }
 
+    if (this.state === 'fall') {
+      this.vy = Math.min(650, this.vy + 980 * dt);
+      this.spr.y += this.vy * dt;
+
+      // Catch onto a branch spot or ground when falling
+      const caughtSpot = this.scene.spots.find(
+        (sp) => Math.abs(sp.x - this.spr.x) < 36 && Math.abs(sp.y - 10 - this.spr.y) < 18 && this.vy > 0
+      );
+      if (caughtSpot) {
+        this.spr.y = caughtSpot.y - (caughtSpot.nest ? 12 : 8);
+        this.vy = 0;
+        this.chooseNextSpot();
+      } else if (this.spr.y >= 595) {
+        this.spr.y = 595;
+        this.vy = 0;
+        this.chooseNextSpot();
+      }
+      return;
+    }
+
     if (this.state === 'perch') {
       this.stateTimer -= dt;
       // Reptilian throat pouch breathing
@@ -4047,6 +9918,7 @@ export class CinderGecko {
         this.chooseNextSpot();
       }
     } else if (this.state === 'crawl') {
+      this.stateTimer -= dt;
       const dx = this.tx - this.spr.x;
       const dy = this.ty - this.spr.y;
       const dist = Math.hypot(dx, dy);
@@ -4055,7 +9927,23 @@ export class CinderGecko {
       else if (dx < -4) this.dir = -1;
       this.flip.scaleX = this.dir;
 
-      const speed = 75; // Slower, deliberate creeping gecko crawl
+      // Intermittent reptile scurry bursts & brief alert pauses
+      if (this.scurryPauseTimer > 0) {
+        this.scurryPauseTimer -= dt;
+        this.body.y = Math.sin(t * 0.005) * 0.8;
+        if (this.scurryPauseTimer <= 0) {
+          this.scurryBurstTimer = 0.32 + Math.random() * 0.45;
+        }
+        return;
+      }
+      this.scurryBurstTimer -= dt;
+      if (this.scurryBurstTimer <= 0 && dist > 35) {
+        this.scurryPauseTimer = 0.14 + Math.random() * 0.22;
+        return;
+      }
+
+      const isGround = Math.abs(dy) < 12 && this.spr.y >= 580;
+      const speed = isGround ? 135 : 95;
       const step = speed * dt;
 
       // Climbing pitch along vertical/diagonal bark
@@ -4063,13 +9951,27 @@ export class CinderGecko {
       this.flip.rotation = this.dir * Phaser.Math.Clamp(angle, -0.65, 0.65);
 
       // Body wiggle along stride
-      this.body.y = Math.sin(t * 0.02) * 1.5;
+      this.body.y = Math.sin(t * 0.025) * 1.5;
 
       if (dist <= step || dist < 8) {
         this.spr.x = this.tx;
         this.spr.y = this.ty;
+        if (this.pathQueue.length > 0) {
+          const next = this.pathQueue.shift()!;
+          this.tx = next.x;
+          this.ty = next.y;
+          this.stateTimer = 8.0;
+        } else {
+          this.state = 'perch';
+          this.stateTimer = 2.6 + Math.random() * 3.2;
+          this.body.setTexture('cinder_gecko_perch');
+          this.flip.rotation = 0;
+        }
+      } else if (this.stateTimer <= 0) {
+        // Never teleport on timeout — simply perch right where it is
+        this.pathQueue = [];
         this.state = 'perch';
-        this.stateTimer = 3.0 + Math.random() * 3.5;
+        this.stateTimer = 2.0 + Math.random() * 2.0;
         this.body.setTexture('cinder_gecko_perch');
         this.flip.rotation = 0;
       } else {
@@ -4141,7 +10043,9 @@ interface SceneData {
   level?: number;
   pets?: string[];
   sandbox?: boolean;
+  testSandbox?: boolean;
   timeTrial?: boolean;
+  roguelike?: boolean;
   challengeId?: string;
   restoredCoins?: number;
   restoredWeapon?: number;
@@ -4159,10 +10063,19 @@ export class AviaryScene extends Phaser.Scene {
   private pauseModalContainer?: Phaser.GameObjects.Container;
   public currentLayout!: LevelLayoutDef;
   public levelDesigner!: LevelDesigner;
+  public stage3D?: Stage3D;
+  private weaponCursorImg?: Phaser.GameObjects.Image;
+  private catDeviceShakeAccum = 0;
+  consumeCatDeviceShake(): number {
+    const v = this.catDeviceShakeAccum;
+    this.catDeviceShakeAccum = 0;
+    return v;
+  }
   private treeCanopyGfx?: Phaser.GameObjects.Graphics;
   private treeTrunkGfx?: Phaser.GameObjects.Graphics;
   private treeFgGfx?: Phaser.GameObjects.Graphics;
   private sceneryImages: Phaser.GameObjects.Image[] = [];
+  public groundFlowers: { x: number; y: number; color?: number }[] = [];
   level = 1;
   petKeys: string[] = [];
   coins = 100;
@@ -4173,6 +10086,7 @@ export class AviaryScene extends Phaser.Scene {
   ended = false;
   spots: Spot[] = [];
   birds: Bird[] = [];
+  dyingBirds: Bird[] = [];
   foods: Food[] = [];
   coinList: Coin[] = [];
   predators: Predator[] = [];
@@ -4194,12 +10108,33 @@ export class AviaryScene extends Phaser.Scene {
   lastSirenBeepSec = -1;
   hadPredators = false;
   missiles: Missile[] = [];
+  poisonClouds: {
+    x: number;
+    y: number;
+    vx: number;
+    r: number;
+    ttl: number;
+    maxTtl: number;
+    puffs: { ox: number; oy: number; sr: number; phase: number; color: number }[];
+    gfx: Phaser.GameObjects.Graphics;
+  }[] = [];
+  silkProjectiles: SilkProjectile[] = [];
   webs: Phaser.GameObjects.Image[] = [];
   pinecones: Phaser.GameObjects.Image[] = [];
+  chronoSlowMoActive = false;
+  chronoSlowMoTimer = 0;
+  chronoCooldown = 18;
+  timeDilationFactor = 1.0;
+  chronoVignette?: Phaser.GameObjects.Graphics;
+  chronoWardGfx?: Phaser.GameObjects.Graphics;
+  chronoSlimeTrails: { x: number; y: number; life: number; maxLife: number; gfx: Phaser.GameObjects.Graphics }[] = [];
   private lastFoodWarn = 0;
   private lastAttack = -9999;
   sandbox = false;
   timeTrial = false;
+  roguelike = false;
+  roguelikeState?: RoguelikeRunState;
+  private roguelikeHudText?: Phaser.GameObjects.Text;
   challengeId?: string;
   batsDefeated = 0;
   timeTrialTime = 180;
@@ -4209,6 +10144,7 @@ export class AviaryScene extends Phaser.Scene {
   private potionMode = false;
   public modal = false;
   private modalItems: Phaser.GameObjects.GameObject[] = [];
+  private shopHabitat3D?: ShopHabitatRenderer | CompanionPlayground3D | PetShowcase3D;
   public feedMiniMenuOpen = false;
   private feedMiniMenuContainer?: Phaser.GameObjects.Container;
   private gemText?: Phaser.GameObjects.Text;
@@ -4230,12 +10166,18 @@ export class AviaryScene extends Phaser.Scene {
   private rainbow?: Phaser.GameObjects.Graphics;
   private cloudClicks = 0;
   private frogmouthClicks = 0;
+  public stickBugRewardClaimed = false;
   frogmouth?: Phaser.GameObjects.Container;
   private cheatBuffer = '';
   private sunbeams?: Phaser.GameObjects.Graphics;
   private ambientMotes: Phaser.GameObjects.Arc[] = [];
   private foregroundVines?: Phaser.GameObjects.Graphics;
   private bgImage?: Phaser.GameObjects.Image;
+
+  public testSandbox = false;
+  public testAutoWaves = false;
+  public testHunger = true;
+  private testSandboxUI?: TestSandboxUI;
 
   constructor() {
     super('Aviary');
@@ -4246,7 +10188,15 @@ export class AviaryScene extends Phaser.Scene {
     this.gamePaused = false;
     this.ended = false;
     this.sandbox = !!data.sandbox;
+    this.testSandbox = !!data.testSandbox;
+    this.testAutoWaves = false;
+    this.testHunger = true;
+    this.testSandboxUI?.destroy();
+    this.testSandboxUI = undefined;
     this.timeTrial = !!data.timeTrial;
+    this.roguelike = !!data.roguelike;
+    this.roguelikeState = this.roguelike ? createRoguelikeState() : undefined;
+    this.roguelikeHudText = undefined;
     this.challengeId = data.challengeId;
     this.batsDefeated = 0;
     this.timeTrialTime = 300;
@@ -4265,6 +10215,7 @@ export class AviaryScene extends Phaser.Scene {
     this.shops = [];
     this.clouds = [];
     this.birds = [];
+    this.dyingBirds = [];
     this.foods = [];
     this.coinList = [];
     this.predators = [];
@@ -4272,8 +10223,15 @@ export class AviaryScene extends Phaser.Scene {
     this.gliders = [];
     this.geckos = [];
     this.missiles = [];
+    this.silkProjectiles = [];
     this.webs = [];
     this.pinecones = [];
+    this.chronoSlowMoActive = false;
+    this.chronoSlowMoTimer = 0;
+    this.chronoCooldown = 18;
+    this.timeDilationFactor = 1.0;
+    this.chronoVignette = undefined;
+    this.chronoSlimeTrails = [];
     this.sceneryImages = [];
     this.spots = [];
     this.treeTrunkGfx = undefined;
@@ -4294,6 +10252,7 @@ export class AviaryScene extends Phaser.Scene {
     this.rainbow = undefined;
     this.cloudClicks = 0;
     this.frogmouthClicks = 0;
+    this.stickBugRewardClaimed = false;
     this.frogmouth = undefined;
     this.cheatBuffer = '';
     this.level = this.sandbox
@@ -4310,9 +10269,20 @@ export class AviaryScene extends Phaser.Scene {
       ? 14
       : this.timeTrial
       ? (data.level ?? 1)
+      : this.roguelike
+      ? 1
       : (data.level ?? sv.level ?? 1);
     const sb = sv.sandbox;
-    if (this.sandbox) {
+    if (this.testSandbox) {
+      this.quality = 3;
+      this.maxFood = 5;
+      this.weapon = 4;
+      this.coins = 999999;
+      this.gems = 9999;
+      this.eggs = 0;
+      this.petKeys = [];
+      this.level = data.level ?? 1;
+    } else if (this.sandbox) {
       this.quality = sb?.quality ?? 1;
       this.maxFood = sb?.maxFood ?? 1;
       this.weapon = sb?.weapon ?? 0;
@@ -4325,6 +10295,14 @@ export class AviaryScene extends Phaser.Scene {
       } else {
         this.petKeys = unlocked.slice(0, 3);
       }
+    } else if (this.roguelike) {
+      this.quality = 1;
+      this.maxFood = 2;
+      this.weapon = 1;
+      this.coins = 250;
+      this.eggs = 0;
+      const starterPool = PETS.slice(0, 12).map((p) => p.key);
+      this.petKeys = [starterPool[Math.floor(Math.random() * starterPool.length)]];
     } else {
       const isWorld5 = getWorldAndStage(this.level).worldId === 5;
       this.quality = data.restoredQuality ?? 1;
@@ -4351,6 +10329,7 @@ export class AviaryScene extends Phaser.Scene {
     this.ended = false;
     this.spots = [];
     this.birds = [];
+    this.dyingBirds = [];
     this.foods = [];
     this.coinList = [];
     this.predators = [];
@@ -4390,6 +10369,8 @@ export class AviaryScene extends Phaser.Scene {
       ? 8
       : this.timeTrial
       ? 25
+      : this.roguelike
+      ? 11
       : d.firstWaveDelay;
     this.webs = [];
     this.pinecones = [];
@@ -4397,7 +10378,180 @@ export class AviaryScene extends Phaser.Scene {
   }
 
   hasCompanion(key: string): boolean {
-    return this.pets.some((p) => p.key === key);
+    return this.pets.some((p) => p.key === key || (p as any).morphedKey === key);
+  }
+
+  getActiveCompanionKeys(): string[] {
+    const keys: string[] = [];
+    for (const p of this.pets) {
+      keys.push(p.key);
+      const mk = (p as any).morphedKey;
+      if (mk && mk !== p.key) keys.push(mk);
+    }
+    return keys;
+  }
+
+  hasSynergy(id: string): boolean {
+    return getActivePetSynergies(this.getActiveCompanionKeys()).some((s) => s.id === id);
+  }
+
+  hasFlockSynergy(id: string): boolean {
+    const keys = this.getActiveCompanionKeys();
+    const matureOrRoyal = this.birds.filter((b) => b.stage >= 2).length;
+    return evaluateFlockSynergies(keys, this.birds.length, matureOrRoyal).some((s) => s.id === id && s.active);
+  }
+
+  getPetDamageMult(): number {
+    return this.hasFlockSynergy('flock_hunters') ? 1.15 : 1.0;
+  }
+
+  openEchoMorphPicker(echoPet: Pet) {
+    const existing = document.getElementById('echo-morph-picker');
+    if (existing) existing.remove();
+
+    const companions: { key: string; label: string; kind: 'ground' | 'air' | 'perch' }[] = [
+      { key: 'chameleon', label: '🦊 Echo (Reset)', kind: 'ground' },
+      { key: 'butterfly', label: '🦋 Flutter', kind: 'air' },
+      { key: 'snail', label: '🐌 Mossy', kind: 'ground' },
+      { key: 'hedgehog', label: '🦔 Spiky', kind: 'ground' },
+      { key: 'badger', label: '🦡 Barnaby', kind: 'ground' },
+      { key: 'porcupine', label: '🪡 Bristle', kind: 'ground' },
+      { key: 'squirrel', label: '🐿️ Nutty', kind: 'ground' },
+      { key: 'woodpecker', label: '🪶 Pip', kind: 'perch' },
+      { key: 'otter', label: '🦢 Gully', kind: 'air' },
+      { key: 'mole', label: '💣 Rocky', kind: 'ground' },
+      { key: 'hound', label: '🐕 Bramble', kind: 'ground' },
+      { key: 'mama', label: '🕊️ Mama', kind: 'air' },
+      { key: 'owl', label: '🦉 Owl', kind: 'perch' },
+      { key: 'cricket', label: '🦗 Chirpy', kind: 'ground' },
+      { key: 'frog', label: '🐸 Bouncer', kind: 'ground' },
+      { key: 'hummingbird', label: '🐦 Hummer', kind: 'air' },
+      { key: 'firefly', label: '✨ Sparky', kind: 'air' },
+      { key: 'ferret', label: '🐾 Fang', kind: 'ground' },
+      { key: 'magpie', label: '🐵🥷 Grimm', kind: 'ground' },
+      { key: 'robin', label: '🐦 Rusty', kind: 'air' },
+      { key: 'hen', label: '🐔 Goldie', kind: 'ground' },
+      { key: 'nightingale', label: '🐨🎵 Melody', kind: 'perch' },
+      { key: 'phoenix_chick', label: '🔥 Asher', kind: 'air' },
+      { key: 'dragonfly', label: '🐉 Dart', kind: 'air' },
+    ];
+
+    const panel = document.createElement('div');
+    panel.id = 'echo-morph-picker';
+    Object.assign(panel.style, {
+      position: 'fixed',
+      left: '50%',
+      top: '50%',
+      transform: 'translate(-50%, -50%)',
+      zIndex: '10000',
+      background: 'rgba(18, 28, 34, 0.94)',
+      border: '2px solid #2dd4bf',
+      borderRadius: '14px',
+      padding: '12px 14px',
+      maxWidth: '420px',
+      boxShadow: '0 12px 32px rgba(0,0,0,0.55)',
+      fontFamily: 'system-ui, sans-serif',
+      color: '#ecfeff',
+    });
+
+    const header = document.createElement('div');
+    Object.assign(header.style, {
+      display: 'flex',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginBottom: '8px',
+      fontWeight: '700',
+      fontSize: '14px',
+    });
+    header.innerHTML = '<span>🦊 Echo Morph — Choose Companion</span>';
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '✕';
+    Object.assign(closeBtn.style, {
+      background: 'transparent',
+      border: 'none',
+      color: '#94a3b8',
+      cursor: 'pointer',
+      fontSize: '15px',
+    });
+    closeBtn.onclick = () => panel.remove();
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    const grid = document.createElement('div');
+    Object.assign(grid.style, {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+      gap: '6px',
+    });
+
+    const curKey = (echoPet as any).morphedKey ?? 'chameleon';
+    for (const c of companions) {
+      const btn = document.createElement('button');
+      btn.textContent = c.label;
+      const isCur = curKey === c.key;
+      Object.assign(btn.style, {
+        padding: '6px 8px',
+        borderRadius: '8px',
+        border: isCur ? '1.5px solid #2dd4bf' : '1px solid rgba(148,163,184,0.35)',
+        background: isCur ? 'rgba(45, 212, 191, 0.25)' : 'rgba(30, 41, 59, 0.85)',
+        color: '#f8fafc',
+        fontSize: '12px',
+        cursor: 'pointer',
+        textAlign: 'left',
+      });
+      btn.onclick = () => {
+        (echoPet as any).morphedKey = c.key === 'chameleon' ? undefined : c.key;
+        if (echoPet.flyer) {
+          echoPet.flyer.spr.destroy();
+          echoPet.flyer = undefined;
+        }
+        if (c.kind === 'ground') {
+          echoPet.baseY = 620;
+          echoPet.img.setOrigin(0.5, 1);
+          echoPet.img.y = 620;
+          if (c.key === 'badger') (echoPet as any).badgerState = 'roam';
+          if (c.key === 'ferret') {
+            (echoPet as any).ferretState = 'roam';
+            (echoPet as any).ferretCd = 0;
+          }
+          if (c.key === 'hound') (echoPet as any).houndState = 'roam';
+          if (c.key === 'frog') {
+            (echoPet as any).frogState = 'idle';
+            (echoPet as any).frogHopT = 0;
+          }
+        } else if (c.kind === 'air') {
+          echoPet.baseY = 300;
+          echoPet.img.setOrigin(0.5, 0.5);
+          echoPet.img.y = 300;
+          (echoPet as any).wy = 300;
+          if (c.key === 'mama' || c.key === 'magpie') {
+            echoPet.flyer = makeFlyer(this, c.key, echoPet.img.x, 300, 11, 2);
+            echoPet.flyer.spr.setScale(0.85);
+            echoPet.flyer.body.setAlpha(0.001);
+            echoPet.flyer.wing.setAlpha(0.001);
+            echoPet.flyer.wingBack?.setAlpha(0.001);
+            (echoPet as any).mamaState = 'fly';
+          }
+          if (c.key === 'otter') (echoPet as any).pelicanState = 'patrol';
+          if (c.key === 'firefly') (echoPet as any).fireflyAuraTimer = 1;
+        } else {
+          const sp = this.spots[2] ?? this.spots[0];
+          const py = sp ? sp.y - 12 : 480;
+          echoPet.baseY = py;
+          echoPet.img.setOrigin(0.5, 0.5);
+          echoPet.img.setPosition(sp ? sp.x : 750, py);
+          if (c.key === 'owl') (echoPet as any).owlState = 'perch';
+          if (c.key === 'woodpecker') (echoPet as any).wpState = 'perch';
+        }
+        echoPet.timer = 0.25;
+        this.burst(echoPet.img.x, echoPet.img.y - 14, 0x2dd4bf, 14);
+        this.toast(`Echo morphed into ${c.label}!`);
+        panel.remove();
+      };
+      grid.appendChild(btn);
+    }
+    panel.appendChild(grid);
+    document.body.appendChild(panel);
   }
 
   barkAllPredators() {
@@ -4408,26 +10562,275 @@ export class AviaryScene extends Phaser.Scene {
   }
 
   spawnSpiderWeb(x: number, y: number) {
+    if (this.webs.length >= 8) {
+      const oldest = this.webs.shift();
+      oldest?.destroy();
+    }
     const web = this.add.image(x, y, 'spider_web').setDepth(8).setInteractive({ useHandCursor: true });
     web.on('pointerdown', () => {
       this.burst(web.x, web.y, 0xffffff, 12);
       this.webs = this.webs.filter((w) => w !== web);
       web.destroy();
     });
+    this.time.delayedCall(22000, () => {
+      if (web.active) {
+        this.webs = this.webs.filter((w) => w !== web);
+        web.destroy();
+      }
+    });
     this.webs.push(web);
   }
 
+  shootSilkProjectile(x: number, y: number, target: Bird) {
+    const angle = Phaser.Math.Angle.Between(x, y, target.spr.x, target.spr.y);
+    const speed = 440;
+    const img = this.add.image(x, y, 'silk_projectile').setDepth(14).setScale(1.2);
+    this.silkProjectiles.push({
+      img,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      targetBird: target,
+      life: 2.2,
+    });
+    this.burst(x, y, 0xffffff, 6);
+  }
+
+  private playPineconeExplosion(x: number, y: number, byPlayer: boolean) {
+    // 1. Bright core flash
+    const core = this.add.circle(x, y, 16, byPlayer ? 0xfef08a : 0xffedd5, 0.95).setDepth(17);
+    this.tweens.add({
+      targets: core,
+      scale: 3.4,
+      alpha: 0,
+      duration: 240,
+      ease: 'Cubic.easeOut',
+      onComplete: () => core.destroy(),
+    });
+
+    // 2. Fiery shockwave ring
+    const ring = this.add.circle(x, y, 14, 0x000000, 0).setStrokeStyle(5, byPlayer ? 0xf59e0b : 0xef4444, 0.95).setDepth(17);
+    this.tweens.add({
+      targets: ring,
+      scale: 5.5,
+      alpha: 0,
+      duration: 380,
+      ease: 'Cubic.easeOut',
+      onComplete: () => ring.destroy(),
+    });
+
+    // 3. Billowing smoke puffs
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * Math.PI * 2 + Math.random() * 0.4;
+      const puff = this.add.circle(x, y, Phaser.Math.Between(10, 16), 0x44403c, 0.72).setDepth(16.5);
+      this.tweens.add({
+        targets: puff,
+        x: x + Math.cos(ang) * Phaser.Math.Between(34, 64),
+        y: y + Math.sin(ang) * Phaser.Math.Between(28, 56) - 16,
+        scale: 2.0,
+        alpha: 0,
+        duration: 460 + i * 35,
+        ease: 'Quad.easeOut',
+        onComplete: () => puff.destroy(),
+      });
+    }
+
+    // 4. Ember bursts + camera shake
+    this.burst(x, y, 0xf59e0b, 18);
+    this.burst(x, y, 0xef4444, 12);
+    this.cameras.main.shake(140, 0.0055);
+  }
+
   throwPinecone(x: number, y: number) {
-    const pc = this.add.image(x, y, 'pinecone').setDepth(8).setInteractive({ useHandCursor: true });
-    pc.on('pointerdown', () => {
-      this.burst(pc.x, pc.y, 0xf59e0b, 16);
-      this.dropCoin(pc.x - 20, pc.y, 100, 'coin_gold');
-      this.dropCoin(pc.x, pc.y - 15, 100, 'coin_gold');
-      this.dropCoin(pc.x + 20, pc.y, 100, 'coin_gold');
+    const pc = this.add.image(x, y, 'pinecone').setDepth(16).setScale(1.25).setInteractive({ useHandCursor: true });
+    const GRAVITY = 520;
+    let vx = Phaser.Math.Between(-140, 140);
+    let vy = -Phaser.Math.Between(370, 440);
+
+    // Aim ballistically toward the nearest active predator if one is present
+    const targetPred = this.nearestPredator(x, y);
+    if (
+      targetPred &&
+      !targetPred.dying &&
+      !targetPred.gone &&
+      !(targetPred.kind === 'vulture' && targetPred.vultureState === 'dormant')
+    ) {
+      const tFlight = Phaser.Math.Clamp(Math.hypot(targetPred.spr.x - x, targetPred.spr.y - y) / 420, 0.65, 1.15);
+      vx = Phaser.Math.Clamp((targetPred.spr.x - x) / tFlight, -460, 460);
+      vy = (targetPred.spr.y - y - 0.5 * GRAVITY * tFlight * tFlight) / tFlight;
+    }
+
+    const spin = (vx >= 0 ? 1 : -1) * Phaser.Math.Between(180, 320);
+    let age = 0;
+    let detonated = false;
+
+    const detonate = (byPlayer: boolean) => {
+      if (detonated) return;
+      detonated = true;
+      this.events.off('update', step);
+      const ex = pc.x;
+      const ey = pc.y;
       this.pinecones = this.pinecones.filter((p) => p !== pc);
       pc.destroy();
-    });
+
+      this.playPineconeExplosion(ex, ey, byPlayer);
+
+      // Blast nearby predators (high damage!)
+      for (const pr of this.predators) {
+        if (pr.dying || pr.gone) continue;
+        if (pr.kind === 'vulture' && pr.vultureState === 'dormant') continue;
+        if (Math.hypot(pr.spr.x - ex, pr.spr.y - ey) < 145) {
+          pr.hit(byPlayer ? 12 : 10, ex, ey);
+        }
+      }
+
+      // Risk & reward: blast hurts/kills ANY bird caught in the radius, even if clicked!
+      for (const b of [...this.birds]) {
+        if (b.dead || b.hidden) continue;
+        if (Math.hypot(b.spr.x - ex, b.spr.y - ey) < 115) {
+          this.floatText(b.spr.x, b.spr.y - 22, '💥 BOOM!', '#ef4444', '#450a0a');
+          this.killBird(b, 'starved');
+        }
+      }
+
+      if (byPlayer) {
+        this.floatText(ex, ey - 18, '💥 +300c!', '#fbbf24', '#78350f');
+        this.dropCoin(ex - 20, ey, 100, 'coin_gold');
+        this.dropCoin(ex, ey - 15, 100, 'coin_gold');
+        this.dropCoin(ex + 20, ey, 100, 'coin_gold');
+      }
+    };
+
+    const step = (_time: number, deltaMs: number) => {
+      if (detonated || !pc.active) {
+        this.events.off('update', step);
+        return;
+      }
+      const dt = Math.min(deltaMs / 1000, 0.05) * this.timeDilationFactor;
+      age += dt;
+      vy += GRAVITY * dt;
+      pc.x += vx * dt;
+      pc.y += vy * dt;
+      pc.angle += spin * dt;
+
+      if (pc.x < 60) {
+        pc.x = 60;
+        vx = Math.abs(vx) * 0.75;
+      } else if (pc.x > W - 60) {
+        pc.x = W - 60;
+        vx = -Math.abs(vx) * 0.75;
+      }
+
+      // Direct hit on an active predator
+      if (age > 0.15) {
+        for (const pr of this.predators) {
+          if (pr.dying || pr.gone) continue;
+          if (pr.kind === 'vulture' && pr.vultureState === 'dormant') continue;
+          if (Math.hypot(pr.spr.x - pc.x, pr.spr.y - pc.y) < 38) {
+            detonate(false);
+            return;
+          }
+        }
+      }
+
+      // Ground impact
+      if (pc.y >= 605) {
+        pc.y = 605;
+        detonate(false);
+      }
+    };
+
+    this.events.on('update', step);
+    pc.once('destroy', () => this.events.off('update', step));
+    pc.on('pointerdown', () => detonate(true));
     this.pinecones.push(pc);
+  }
+
+  triggerChronoSlowMo(sourceX: number, sourceY: number) {
+    if (this.chronoSlowMoActive) return;
+    this.chronoSlowMoActive = true;
+    this.chronoSlowMoTimer = 6.8;
+    this.timeDilationFactor = 0.28;
+
+    playChronoSlowSound();
+
+    // Visual: expanding cyan temporal shockwave ring
+    const shockwave = this.add.graphics().setDepth(26);
+    this.tweens.addCounter({
+      from: 15,
+      to: 650,
+      duration: 650,
+      ease: 'Cubic.easeOut',
+      onUpdate: (tw) => {
+        const r = tw.getValue() ?? 15;
+        const progress = Math.max(0, Math.min(1, (r - 15) / 635));
+        shockwave.clear();
+        shockwave.lineStyle(4 * (1 - progress), 0x38bdf8, 1 - progress);
+        shockwave.strokeCircle(sourceX, sourceY, r);
+      },
+      onComplete: () => {
+        shockwave.destroy();
+      },
+    });
+
+    this.burst(sourceX, sourceY, 0x06b6d4, 18);
+    this.burst(sourceX, sourceY, 0xa5f3fc, 12);
+    this.floatText(sourceX, sourceY - 35, '⏳ CHRONO WARP! (TIME DILATION 0.28x)', '#38bdf8', '#083344');
+
+    if (!this.chronoVignette) {
+      this.chronoVignette = this.add.graphics().setDepth(24);
+    }
+    this.renderChronoVignette();
+  }
+
+  endChronoSlowMo() {
+    if (!this.chronoSlowMoActive) return;
+    this.chronoSlowMoActive = false;
+    this.timeDilationFactor = 1.0;
+    this.chronoCooldown = 20 + Math.random() * 5;
+
+    playChronoResumeSound();
+
+    if (this.chronoVignette) {
+      this.chronoVignette.clear();
+      this.chronoVignette.destroy();
+      this.chronoVignette = undefined;
+    }
+    if (this.chronoWardGfx) {
+      this.chronoWardGfx.clear();
+      this.chronoWardGfx.destroy();
+      this.chronoWardGfx = undefined;
+    }
+
+    this.floatText(W / 2, 75, '⌛ Normal Time Resumed!', '#a5f3fc', '#083344');
+  }
+
+  isAboveChronoSlime(x: number, y: number, radius = 40): boolean {
+    return this.chronoSlimeTrails.some(
+      (s) => Math.abs(x - s.x) < radius && y <= s.y + 16
+    );
+  }
+
+  private renderChronoVignette() {
+    if (!this.chronoVignette) return;
+    this.chronoVignette.clear();
+    // Glowing cyan temporal edge border
+    this.chronoVignette.lineStyle(8, 0x06b6d4, 0.45);
+    this.chronoVignette.strokeRect(4, 4, W - 8, H - 8);
+    this.chronoVignette.lineStyle(3, 0x38bdf8, 0.7);
+    this.chronoVignette.strokeRect(8, 8, W - 16, H - 16);
+  }
+
+  addChronoSlime(x: number, y: number) {
+    if (this.chronoSlimeTrails.length > 25) {
+      const old = this.chronoSlimeTrails.shift();
+      old?.gfx.destroy();
+    }
+    const gfx = this.add.graphics().setDepth(3);
+    gfx.fillStyle(0x06b6d4, 0.45);
+    gfx.fillEllipse(x, y, 24, 8);
+    gfx.fillStyle(0xa5f3fc, 0.7);
+    gfx.fillCircle(x, y, 3.5);
+    this.chronoSlimeTrails.push({ x, y, life: 8.5, maxLife: 8.5, gfx });
   }
 
   preload() {
@@ -4441,6 +10844,7 @@ export class AviaryScene extends Phaser.Scene {
     this.birdText = undefined as any;
     this.shops = [];
     this.birds = [];
+    this.dyingBirds = [];
     this.foods = [];
     this.coinList = [];
     this.predators = [];
@@ -4448,8 +10852,15 @@ export class AviaryScene extends Phaser.Scene {
     this.gliders = [];
     this.geckos = [];
     this.missiles = [];
+    this.silkProjectiles = [];
     this.webs = [];
     this.pinecones = [];
+    this.chronoSlowMoActive = false;
+    this.chronoSlowMoTimer = 0;
+    this.chronoCooldown = 18;
+    this.timeDilationFactor = 1.0;
+    this.chronoVignette = undefined;
+    this.chronoSlimeTrails = [];
     this.sceneryImages = [];
     this.spots = [];
     this.treeTrunkGfx = undefined;
@@ -4474,9 +10885,24 @@ export class AviaryScene extends Phaser.Scene {
 
     this.drawBackground();
     this.drawTree();
+    this.stage3D?.destroy();
+    this.stage3D = new Stage3D(this);
     this.initStickBug();
     this.buildToolbar();
     this.buildHud();
+
+    if (this.testSandbox) {
+      this.testSandboxUI = new TestSandboxUI(this);
+      this.events.once('shutdown', () => {
+        this.testSandboxUI?.destroy();
+        this.testSandboxUI = undefined;
+      });
+      this.events.once('destroy', () => {
+        this.testSandboxUI?.destroy();
+        this.testSandboxUI = undefined;
+      });
+      this.toast('🧪 Test Sandbox Active! Summon anything from the panel.');
+    }
 
     if (this.sandbox) {
       const saved = loadSave().sandbox?.birds;
@@ -4516,6 +10942,7 @@ export class AviaryScene extends Phaser.Scene {
       if (ws.worldId === 5) {
         // Pure Boss Arena (Insaniquarium Tank 5 style): absolutely zero songbirds!
         this.birds = [];
+    this.dyingBirds = [];
         AviaryScene.suspendedGame = undefined;
         patchSave({ suspendedSession: undefined });
       } else if (this.initData?.restoredBirds && this.initData.restoredBirds.length > 0) {
@@ -4560,6 +10987,11 @@ export class AviaryScene extends Phaser.Scene {
           this.weapon = Math.max(this.weapon, 1);
         } else if (ws.worldId === 5) {
           // World 5 Pure Boss Arena: zero songbirds!
+        } else if (this.roguelike) {
+          this.birds.push(
+            new Bird(this, 380, 250, 1, false, false, 'sparrow'),
+            new Bird(this, 620, 300, 1, false, false, 'sparrow')
+          );
         } else if (this.level === 1) {
           this.birds.push(new Bird(this, 500, 260, 0, false, false, 'sparrow'));
         } else {
@@ -4569,7 +11001,7 @@ export class AviaryScene extends Phaser.Scene {
           );
         }
       }
-      if (!this.sandbox && !this.timeTrial && !this.challengeId && ws.worldId !== 5) {
+      if (!this.sandbox && !this.timeTrial && !this.challengeId && !this.roguelike && ws.worldId !== 5) {
         this.time.addEvent({ delay: 5000, loop: true, callback: () => this.saveCampaignSession() });
         window.addEventListener('beforeunload', () => this.saveCampaignSession());
       }
@@ -4583,6 +11015,13 @@ export class AviaryScene extends Phaser.Scene {
       if (k === 'nightingale') this.spots[5].reserved = true;
       this.pets.push(new Pet(this, k));
     }
+    const activeSyns = getActivePetSynergies(this.petKeys);
+    if (activeSyns.length > 0) {
+      this.time.delayedCall(900, () => {
+        const label = activeSyns.map((s) => `${s.icon} ${s.name}`).join(' • ');
+        this.toast(`⚡ Synergies Active: ${label}`);
+      });
+    }
 
     if (ws.worldId === 5) {
       // Pure Boss Arena (Insaniquarium Tank 5 style): zero songbirds! All 16 companions + player weapons!
@@ -4591,6 +11030,7 @@ export class AviaryScene extends Phaser.Scene {
         b.shadow?.destroy();
       });
       this.birds = [];
+    this.dyingBirds = [];
       this.shadowRocBoss = new ShadowRocBoss(this);
     }
 
@@ -4611,13 +11051,41 @@ export class AviaryScene extends Phaser.Scene {
     });
 
     window.addEventListener('keydown', this.onKeyDown);
-    this.events.once('shutdown', () => window.removeEventListener('keydown', this.onKeyDown));
+    const onDeviceMotion = (e: DeviceMotionEvent) => {
+      const acc = e.acceleration;
+      const inc = e.accelerationIncludingGravity;
+      let mag = 0;
+      if (acc && acc.x !== null && acc.y !== null && acc.z !== null) {
+        mag = Math.hypot(acc.x, acc.y, acc.z);
+        if (mag > 12) this.catDeviceShakeAccum += mag * 14;
+      } else if (inc && inc.x !== null && inc.y !== null && inc.z !== null) {
+        mag = Math.abs(Math.hypot(inc.x, inc.y, inc.z) - 9.81);
+        if (mag > 12) this.catDeviceShakeAccum += mag * 14;
+      }
+    };
+    window.addEventListener('devicemotion', onDeviceMotion);
+    this.events.once('shutdown', () => {
+      window.removeEventListener('keydown', this.onKeyDown);
+      window.removeEventListener('devicemotion', onDeviceMotion);
+      this.input.setDefaultCursor('default');
+    });
+
+    this.buildWeaponCursorTextures();
+    this.weaponCursorImg = this.add.image(0, 0, 'weapon_cursor_0').setDepth(9999).setVisible(false);
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
       if (this.ended || this.modal || this.gamePaused || p.y >= BAR_Y || (this.feedMiniMenuOpen && p.y >= 548)) return;
       if (this.potionMode) {
         this.usePotion(p.x, p.y);
         return;
+      }
+
+      // Priority: Free tangled birds when clicked by player!
+      for (const b of this.birds) {
+        if (!b.dead && !b.hidden && b.state === 'tangled' && Phaser.Math.Distance.Between(p.x, p.y, b.spr.x, b.spr.y) < 55 * b.scale) {
+          b.breakFreeFromSilk();
+          return;
+        }
       }
       // In My Aviary, clicking on a bird pets it with chirps & hearts (does NOT open a modal!)
       if (this.sandbox) {
@@ -4660,7 +11128,7 @@ export class AviaryScene extends Phaser.Scene {
           }
         }
       }
-      // In World 5, clicking a companion pet revives them if fainted!
+      // In World 5, clicking a companion pet revives them if fainted, or heals them if hurt!
       if (ws.worldId === 5) {
         for (const pet of this.pets) {
           const px = pet.img?.x ?? (pet.flyer?.spr.x ?? -100);
@@ -4668,6 +11136,10 @@ export class AviaryScene extends Phaser.Scene {
           if (Phaser.Math.Distance.Between(p.x, p.y, px, py) < 55) {
             if (pet.fainted || pet.stunTimer > 0) {
               this.reviveCompanionPet(pet);
+              return;
+            }
+            if (pet.hp < pet.maxHp) {
+              this.healCompanionPet(pet, 30);
               return;
             }
           }
@@ -4683,6 +11155,19 @@ export class AviaryScene extends Phaser.Scene {
           this.lastAttack = now;
           return;
         }
+      }
+
+      // If a cat is clinging to the player's weapon, disable all weapon attacks until shaken off!
+      const clingingCat = this.predators.find((pr) => !pr.dying && pr.kind === 'cat' && pr.catState === 'cursor_cling');
+      if (clingingCat) {
+        const isTouch = (p as any).pointerType === 'touch';
+        if (isTouch && Phaser.Math.Distance.Between(p.x, p.y, clingingCat.spr.x, clingingCat.spr.y) < 105) {
+          clingingCat.grabCling(p.x, p.y);
+          this.floatText(clingingCat.spr.x, clingingCat.spr.y - 36, '😾 SHAKE TO RECLAIM!', '#fde047', '#7f1d1d');
+        } else {
+          this.floatText(p.x, p.y - 24, isTouch ? '🚫 NO WEAPON! GRAB THE CAT!' : '🚫 WEAPON STOLEN! SHAKE OFF!', '#fca5a5', '#7f1d1d');
+        }
+        return;
       }
 
       // Check if clicked an incoming Void Orb to shoot it down!
@@ -4723,14 +11208,26 @@ export class AviaryScene extends Phaser.Scene {
       // 2. Check for regular combat predators (Fighting Mode vs Normal Mode)
       const combatPredators = this.predators.filter((pr) => !pr.dying && pr.kind !== 'glutton');
       if (combatPredators.length > 0) {
+        if (this.roguelike && this.roguelikeState) {
+          const minCd = 200 * this.roguelikeState.fireRateMult;
+          if (now - this.lastAttack < minCd) return;
+        }
         // FIGHTING MODE:
         // Clicks fire weapons at predators. Does NOT drop food in open air, preventing wasted coins!
         let hitAny = false;
+        const baseDmg = WEAPON_DMG[this.weapon] + (this.roguelikeState?.dmgBonus ?? 0);
         for (const pr of combatPredators) {
           const d = Phaser.Math.Distance.Between(p.x, p.y, pr.spr.x, pr.spr.y);
           if (d < pr.radius + 40) {
-            const dmg = WEAPON_DMG[this.weapon];
-            pr.hit(dmg, p.x, p.y);
+            pr.hit(baseDmg, p.x, p.y);
+            if (this.roguelikeState && this.roguelikeState.splashRatio > 0) {
+              const splashDmg = Math.max(1, Math.round(baseDmg * this.roguelikeState.splashRatio));
+              for (const other of combatPredators) {
+                if (other !== pr && !other.dying && Phaser.Math.Distance.Between(pr.spr.x, pr.spr.y, other.spr.x, other.spr.y) < 120) {
+                  other.hit(splashDmg, other.spr.x, other.spr.y);
+                }
+              }
+            }
             playWeaponSound(this.weapon);
             this.playAttackFx(this.weapon, p.x, p.y, pr);
             hitAny = true;
@@ -4870,11 +11367,13 @@ export class AviaryScene extends Phaser.Scene {
       g.fillStyle(Phaser.Utils.Array.GetRandom(cols), 1);
       g.fillTriangle(x, y, x + 4.2, y, x + 2, y - h);
     }
+    this.groundFlowers = [];
     const petals = [0xff7aa2, 0xffffff, 0xffd23f, 0xb48cff];
     for (let i = 0; i < 32; i++) {
       const x = Math.random() * W;
       const y = 590 + Math.random() * 30;
       const pCol = Phaser.Utils.Array.GetRandom(petals);
+      this.groundFlowers.push({ x, y, color: pCol });
       g.fillStyle(0x000000, 0.22);
       g.fillEllipse(x, y + 2.5, 9, 4);
       g.fillStyle(pCol, 1);
@@ -4941,12 +11440,32 @@ export class AviaryScene extends Phaser.Scene {
         .setScale(sc.scale ?? 1.0)
         .setFlipX(!!sc.flipX);
       this.sceneryImages.push(img);
+      if (sc.texture === 'scenery_flower_bush') {
+        this.groundFlowers.push({ x: sc.x, y: sc.y - 12, color: 0xff7aa2 });
+      }
     }
+  }
+
+  public getGroundFlowers(): { x: number; y: number; color?: number }[] {
+    if (!this.groundFlowers || this.groundFlowers.length === 0) {
+      this.groundFlowers = [
+        { x: 140, y: 595, color: 0xff7aa2 },
+        { x: 260, y: 602, color: 0xffd23f },
+        { x: 420, y: 592, color: 0xb48cff },
+        { x: 580, y: 608, color: 0xffffff },
+        { x: 740, y: 596, color: 0xff7aa2 },
+        { x: 910, y: 604, color: 0xffd23f },
+        { x: 1080, y: 593, color: 0xb48cff },
+        { x: 1190, y: 602, color: 0xff7aa2 },
+      ];
+    }
+    return this.groundFlowers;
   }
 
   public redrawLevelLayout() {
     this.drawSceneryProps();
     this.drawTree();
+    this.stage3D?.rebuildEnvironment();
   }
 
   public reloadDefaultLayout() {
@@ -5039,14 +11558,26 @@ export class AviaryScene extends Phaser.Scene {
   }
 
   peekStickBug() {
+    if (this.stage3D?.stickBug) {
+      this.stage3D.stickBug.eyeOpen = 1.0;
+      this.time.delayedCall(2200, () => {
+        if (this.stage3D?.stickBug && !this.stage3D.stickBug.isDancing) {
+          this.stage3D.stickBug.eyeOpen = 0.0;
+        }
+      });
+      return;
+    }
+
     if (!this.frogmouth || !this.frogmouth.active) return;
-    const img = this.frogmouth.getAt(0) as Phaser.GameObjects.Image;
-    if (img && img.active) {
+    const img = this.frogmouth.getAt(0) as any;
+    if (img && img.active && typeof img.setTexture === 'function') {
       const ws = getWorldAndStage(this.level);
       const worldId = this.sandbox ? 1 : ws.worldId;
       img.setTexture(`stick_bug_peeking_${worldId}`);
       this.time.delayedCall(2200, () => {
-        if (img && img.active) img.setTexture(`stick_bug_hidden_${worldId}`);
+        if (img && img.active && typeof img.setTexture === 'function') {
+          img.setTexture(`stick_bug_hidden_${worldId}`);
+        }
       });
     }
   }
@@ -5302,6 +11833,25 @@ export class AviaryScene extends Phaser.Scene {
           this.drawNest(spot);
         }
       }
+
+      // Add wooden branch resting spots all along every branch (u = 0.28, 0.50, 0.72) and secondary sub-branch twigs
+      // so all species can rest anywhere along the actual tree branches (except where nests are preserved)!
+      for (let bIdx = 0; bIdx < tree.branches.length; bIdx++) {
+        const b = tree.branches[bIdx];
+        for (const u of [0.28, 0.50, 0.72]) {
+          const pt = evaluateBranchPoint(b, u, tree.branches);
+          const tooClose = this.spots.some((s) => Phaser.Math.Distance.Between(s.x, s.y, pt.x, pt.y) < 30);
+          if (!tooClose) {
+            this.spots.push({
+              x: pt.x,
+              y: pt.y,
+              nest: false,
+              eggT: 0,
+              nestStage: 0,
+            });
+          }
+        }
+      }
     }
 
     // Free standalone perches & nests placed anywhere on screen!
@@ -5350,82 +11900,75 @@ export class AviaryScene extends Phaser.Scene {
     const ws = getWorldAndStage(this.level);
     const worldId = this.sandbox ? 1 : ws.worldId;
 
-    // Environmental Secret: The Suspicious "Stick" (Camouflaged Stick Bug per World)
-    const spawnStickBug = Math.random() < 0.35;
-    if (spawnStickBug) {
-      const onGround = Math.random() < 0.45;
-      let bugX: number;
-      let bugY: number;
-      let rot: number;
-      if (onGround) {
-        bugX = Phaser.Math.Between(340, 680);
-        bugY = 584;
-        rot = 0.08;
-      } else {
-        if (worldId === 1) {
-          bugX = 160; bugY = 430; rot = -0.32;
-        } else if (worldId === 2) {
-          bugX = 865; bugY = 415; rot = 0.25;
-        } else if (worldId === 3) {
-          bugX = 360; bugY = 410; rot = -0.42;
-        } else {
-          bugX = 220; bugY = 420; rot = -0.28;
-        }
+    const pos3D = this.stage3D?.stickBugScreenPos;
+    const bugX: number = pos3D ? pos3D.x : (worldId === 1 ? 160 : worldId === 2 ? 865 : worldId === 3 ? 360 : 220);
+    const bugY: number = pos3D ? pos3D.y : (worldId === 1 ? 430 : worldId === 2 ? 415 : worldId === 3 ? 410 : 420);
+    this.setupStickBugInteraction(bugX, bugY);
+  }
+
+  setupStickBugInteraction(x: number, y: number) {
+    if (this.frogmouth) {
+      this.frogmouth.destroy();
+      this.frogmouth = undefined;
+    }
+
+    const frogContainer = this.add.container(x, y).setDepth(28);
+    // Transparent interactive zone over the 3D stick bug model (110x60 hit box)
+    const hitZone = this.add.zone(0, 0, 110, 60).setInteractive({ useHandCursor: true });
+    frogContainer.add(hitZone);
+    frogContainer.setSize(110, 60);
+    this.frogmouth = frogContainer;
+    this.frogmouthClicks = 0;
+
+    let lastClickTime = 0;
+    const onStickBugClicked = () => {
+      const now = Date.now();
+      if (now - lastClickTime < 250) return;
+      lastClickTime = now;
+
+      this.frogmouthClicks++;
+
+      // Trigger 3D Stick Bug Dance & Eyes!
+      if (this.stage3D?.stickBug) {
+        this.stage3D.stickBug.triggerDance();
       }
-      const frogContainer = this.add.container(bugX, bugY).setDepth(onGround ? 11 : 6);
-      const frogImg = this.add.image(0, 0, `stick_bug_hidden_${worldId}`).setRotation(rot);
-      frogContainer.add(frogImg);
-      frogContainer.setSize(44, 24).setInteractive({ useHandCursor: true });
-      this.frogmouth = frogContainer;
-      this.frogmouthClicks = 0;
 
-      // Periodic peek: eyes open curiously for 2.2 seconds then close again
-      this.time.addEvent({
-        delay: Phaser.Math.Between(8000, 13000),
-        loop: true,
-        callback: () => {
-          if (!frogContainer.active) return;
-          this.peekStickBug();
-        },
-      });
+      playStickBugClickSound();
+      this.burst(frogContainer.x, frogContainer.y, 0x4ade80, 14);
+      this.burst(frogContainer.x, frogContainer.y, 0xffd700, 18);
+      this.floatText(frogContainer.x, frogContainer.y - 30, 'O_O GET STICK BUGGED!', '#4ade80', '#0f172a');
 
-      frogContainer.on('pointerdown', () => {
-        this.frogmouthClicks++;
-        this.peekStickBug();
-        this.tweens.add({
-          targets: frogContainer,
-          rotation: rot + (Math.random() - 0.5) * 0.4,
-          scaleX: 1.2,
-          scaleY: 0.8,
-          duration: 90,
-          yoyo: true,
-        });
-        this.floatText(frogContainer.x, frogContainer.y - 20, 'O_O', '#ffffff', '#3a2412');
-
-        if (this.frogmouthClicks >= 2) {
-          this.frogmouthClicks = -9999;
-          unlockAchievement('frogmouth_spotter', this);
-          this.burst(frogContainer.x, frogContainer.y, 0xffd700, 16);
-          this.floatText(frogContainer.x, frogContainer.y - 30, 'SQUAWK!', '#ffe600', '#000000');
-          this.toast('🪵 You discovered the camouflaged Stick Bug! +Golden Pinecone!');
-
-          if (this.sandbox) {
-            this.dropGem(frogContainer.x, frogContainer.y, 10, 'drop_pinecone');
-          } else {
-            this.dropCoin(frogContainer.x, frogContainer.y, 50);
-          }
-
-          this.tweens.add({
-            targets: frogContainer,
-            x: bugX + (bugX > W / 2 ? 180 : -180),
-            y: bugY - 140,
-            rotation: -1.2,
-            duration: 1100,
-            ease: 'Quad.easeIn',
-            onComplete: () => frogContainer.destroy(),
-          });
+      // Drop money as easter egg reward ONLY ONCE PER GAME!
+      if (!this.stickBugRewardClaimed) {
+        this.stickBugRewardClaimed = true;
+        if (this.sandbox) {
+          this.dropGem(frogContainer.x, frogContainer.y, 3, 'drop_pinecone');
+        } else {
+          this.dropCoin(frogContainer.x, frogContainer.y + 10, 40, 'coin_gold');
         }
-      });
+
+        this.toast('🪵 You found the camouflaged Stick Bug! +40c');
+        unlockAchievement('frogmouth_spotter', this);
+      } else {
+        const funnyGrooves = [
+          '🕺 *stick bug grooving intensifies*',
+          '🌿 He’s still got the moves!',
+          '✨ You already found him, but he’s still vibing!',
+          '🎵 Can’t stop the twig rhythm!'
+        ];
+        this.toast(funnyGrooves[this.frogmouthClicks % funnyGrooves.length]);
+      }
+    };
+
+    hitZone.on('pointerdown', onStickBugClicked);
+    frogContainer.setInteractive(new Phaser.Geom.Rectangle(-55, -30, 110, 60), Phaser.Geom.Rectangle.Contains);
+    frogContainer.on('pointerdown', onStickBugClicked);
+  }
+
+  removeStickBugInteraction() {
+    if (this.frogmouth) {
+      this.frogmouth.destroy();
+      this.frogmouth = undefined;
     }
   }
 
@@ -5452,23 +11995,23 @@ export class AviaryScene extends Phaser.Scene {
       draw: (s: ButtonState) => {
         bg.clear();
         if (s === 'locked') {
-          bg.fillStyle(0x18100a, 1);
+          bg.fillStyle(0x1b120b, 1);
           bg.fillRoundedRect(-w / 2, -h / 2 + 3, w, h, 12);
-          bg.fillStyle(0x28190e, 1);
+          bg.fillStyle(0x3a2a1e, 1);
           bg.fillRoundedRect(-w / 2, -h / 2, w, h, 12);
-          bg.lineStyle(2, 0x4a321f, 0.9);
+          bg.lineStyle(2, 0x6f5136, 0.95);
           bg.strokeRoundedRect(-w / 2, -h / 2, w, h, 12);
-          c.setAlpha(0.68);
+          c.setAlpha(0.92);
           return;
         }
-        const fill = s === 'selected' ? 0xffd86b : s === 'disabled' ? 0x8a7a6a : 0xf4e2bd;
+        const fill = s === 'selected' ? 0xffd86b : s === 'disabled' ? 0x6b5c4d : 0xf4e2bd;
         bg.fillStyle(0x3a2412, 1);
         bg.fillRoundedRect(-w / 2, -h / 2 + 3, w, h, 12);
         bg.fillStyle(fill, 1);
         bg.fillRoundedRect(-w / 2, -h / 2, w, h, 12);
-        bg.lineStyle(3, s === 'selected' ? 0xff9a1f : 0xa87a4a, 1);
+        bg.lineStyle(3, s === 'selected' ? 0xff9a1f : s === 'disabled' ? 0x8b7763 : 0xa87a4a, 1);
         bg.strokeRoundedRect(-w / 2, -h / 2, w, h, 12);
-        c.setAlpha(s === 'disabled' ? 0.88 : 1);
+        c.setAlpha(s === 'disabled' ? 0.94 : 1);
       },
     };
     btn.draw('normal');
@@ -5512,12 +12055,18 @@ export class AviaryScene extends Phaser.Scene {
       def.buy();
       this.refreshUi();
     });
-    const img = this.add.image(-w / 2 + 22, -4, icon).setScale(iconScale);
-    const t = (dx: number, dy: number, size: number, color: string) => this.add.text(dx, dy, '', { fontFamily: FONT, fontSize: size + 'px', fontStyle: 'bold', color }).setOrigin(0.5);
-    const tt = t(10, -22, totalButtons > 7 ? 12 : 13, '#4a2c12');
+    const img = this.add.image(-w / 2 + 18, -3, icon);
+    const maxIconDim = totalButtons > 7 ? 26 : 30;
+    const natMax = Math.max(img.width || 32, img.height || 32);
+    img.setScale(Math.min(iconScale, maxIconDim / natMax));
+
+    const t = (dx: number, dy: number, size: number, color: string) =>
+      this.add.text(dx, dy, '', { fontFamily: FONT, fontSize: size + 'px', fontStyle: 'bold', color }).setOrigin(0.5);
+    const tt = t(0, -25, totalButtons > 7 ? 11 : 12, '#4a2c12');
     tt.setText(title);
-    const sub = t(10, -3, 16, '#7a4a22');
-    const tiny = t(0, 26, totalButtons > 7 ? 11 : 12, '#5a3a1c');
+    if (tt.width > w - 10) tt.setScale((w - 10) / tt.width);
+    const sub = t(13, -3, totalButtons > 7 ? 14 : 15, '#7a4a22');
+    const tiny = t(0, 24, totalButtons > 7 ? 10 : 11, '#5a3a1c');
     btn.c.add([img, tt, sub, tiny]);
     this.shops.push({
       btn,
@@ -5660,7 +12209,7 @@ export class AviaryScene extends Phaser.Scene {
     // World 4: 8 buttons (Quality, More Food, Baby Bird, Mama, Cinder Gecko, Sugar Glider, Slingshot, Egg)
     // World 5: 2 buttons (Weapon Upgrade, Titanoraptor Climax Status)
     const isWorld5 = worldId === 5;
-    const hasEgg = ((!this.timeTrial && !this.challengeId) || this.challengeId === 'apex_havoc') && !isWorld5;
+    const hasEgg = ((!this.timeTrial && !this.challengeId && !this.roguelike) || this.challengeId === 'apex_havoc') && !isWorld5;
     const baseCount = this.challengeId === 'apex_havoc' ? 7 : worldId === 1 ? 4 : worldId === 2 ? 5 : 7;
     const totalButtons = isWorld5 ? 2 : baseCount + (hasEgg ? 1 : 0);
 
@@ -5766,44 +12315,44 @@ export class AviaryScene extends Phaser.Scene {
         }, totalButtons);
       }
 
-      // Slot in World 3: Tree Creeper & Rainbow Toucan
+      // Slot in World 3: Orchid Mantis (ambush hunter) & Canopy Chameleon (beetle muncher)
       if (worldId === 3) {
-        this.addShop(idx++, 'Tree Creeper', 'bird_tree_creeper', 0.5, {
+        this.addShop(idx++, 'Orchid Mantis', 'bird_mantis', 0.5, {
           cost: () => 250,
           enabled: () => true,
           unlocked: () => this.birds.some((b) => b.stage >= 2 || b.isBreeder),
-          lockedReason: () => 'Grow a bird to Adult to unlock Tree Creeper!',
+          lockedReason: () => 'Grow a bird to Adult to unlock Orchid Mantis!',
           texts: () => {
             const locked = !this.birds.some((b) => b.stage >= 2 || b.isBreeder);
             return {
               sub: locked ? '🔒' : '250',
-              tiny: locked ? 'Need Adult' : 'Crunches chicks -> Beetles',
+              tiny: locked ? 'Need Adult' : 'Hunts chicks -> Moths',
             };
           },
           buy: () => {
             this.coins -= 250;
-            this.birds.push(new Bird(this, Phaser.Math.Between(100, 600), -40, 2, false, false, 'tree_creeper'));
-            this.toast('🪲 Tree Creeper joined! Crunches feeder chicks and drops Golden Tree Beetles (150c)!');
+            this.birds.push(new Bird(this, Phaser.Math.Between(100, 600), -40, 2, false, false, 'mantis'));
+            this.toast('🌸 Orchid Mantis joined! Hunts feeder chicks and drops Orchid Moths (150c)!');
           },
         }, totalButtons);
 
-        // Rainbow Toucan (Beetle Muncher)
-        this.addShop(idx++, 'Rainbow Toucan', 'bird_toucan', 0.48, {
+        // Canopy Chameleon (Moth Tongue-Snatcher)
+        this.addShop(idx++, 'Canopy Chameleon', 'bird_chameleon', 0.48, {
           cost: () => 500,
           enabled: () => true,
-          unlocked: () => this.birds.some((b) => b.species.key === 'tree_creeper') || this.eggs >= 1,
-          lockedReason: () => 'Need a Tree Creeper in your flock to unlock Toucan!',
+          unlocked: () => this.birds.some((b) => b.species.key === 'mantis' || b.species.key === 'forest_falcon' || b.species.key === 'tree_creeper') || this.eggs >= 1,
+          lockedReason: () => 'Need an Orchid Mantis in your flock to unlock Chameleon!',
           texts: () => {
-            const locked = !this.birds.some((b) => b.species.key === 'tree_creeper') && this.eggs < 1;
+            const locked = !this.birds.some((b) => b.species.key === 'mantis' || b.species.key === 'forest_falcon' || b.species.key === 'tree_creeper') && this.eggs < 1;
             return {
               sub: locked ? '🔒' : '500',
-              tiny: locked ? 'Need Tree Creeper' : 'Munches Beetles -> Pearls',
+              tiny: locked ? 'Need Mantis' : 'Snatches Moths -> Amber',
             };
           },
           buy: () => {
             this.coins -= 500;
-            this.birds.push(new Bird(this, Phaser.Math.Between(100, 600), -40, 2, false, false, 'toucan'));
-            this.toast('🌈 Rainbow Toucan joined! Catches Golden Tree Beetles and drops Forest Pearls (500c)!');
+            this.birds.push(new Bird(this, Phaser.Math.Between(100, 600), -40, 2, false, false, 'chameleon'));
+            this.toast('🦎 Canopy Chameleon joined! Snatches Orchid Moths and drops Sun Amber (500c)!');
           },
         }, totalButtons);
       }
@@ -6132,114 +12681,289 @@ export class AviaryScene extends Phaser.Scene {
 
   openPetSelectionModal() {
     this.modal = true;
-    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.78).setDepth(80).setInteractive();
+    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.78).setDepth(150).setInteractive();
     this.modalItems.push(shade);
 
-    const pw = 920;
-    const ph = 580;
-    const panel = this.add.graphics().setDepth(81);
-    panel.fillStyle(0x22140a, 1);
-    panel.fillRoundedRect(W / 2 - pw / 2, H / 2 - ph / 2, pw, ph, 24);
+    const pw = 1160;
+    const ph = 640;
+    const px0 = W / 2 - pw / 2;
+    const py0 = H / 2 - ph / 2;
+    const panel = this.add.graphics().setDepth(151);
+    // Warm timber sanctuary frame
+    panel.fillStyle(0x2f1b0e, 1);
+    panel.fillRoundedRect(px0, py0, pw, ph, 24);
+    panel.fillStyle(0x462d1b, 1);
+    panel.fillRoundedRect(px0 + 10, py0 + 10, pw - 20, ph - 20, 18);
     panel.lineStyle(5, 0xd4a034, 1);
-    panel.strokeRoundedRect(W / 2 - pw / 2, H / 2 - ph / 2, pw, ph, 24);
+    panel.strokeRoundedRect(px0, py0, pw, ph, 24);
+    panel.lineStyle(2, 0x8a5b23, 1);
+    panel.strokeRoundedRect(px0 + 6, py0 + 6, pw - 12, ph - 12, 18);
     this.modalItems.push(panel);
 
-    const title = this.add.text(W / 2, H / 2 - ph / 2 + 36, 'COMPANION ROSTER (MAX 3)', {
-      fontFamily: FONT,
-      fontSize: '28px',
-      fontStyle: 'bold',
-      color: '#ffdd77',
-      stroke: '#1a0d05',
-      strokeThickness: 5,
-    }).setOrigin(0.5).setDepth(82);
-    this.modalItems.push(title);
+    const title = this.add
+      .text(W / 2, py0 + 30, 'COMPANION PLAYGROUND', {
+        fontFamily: FONT,
+        fontSize: '28px',
+        fontStyle: 'bold',
+        color: '#ffdd77',
+        stroke: '#1a0d05',
+        strokeThickness: 5,
+      })
+      .setOrigin(0.5)
+      .setDepth(152);
+    const subtitle = this.add
+      .text(W / 2, py0 + 54, 'Rescued companions play in the meadow! Click a pet in the park or below to pick 3 for your Aviary.', {
+        fontFamily: FONT,
+        fontSize: '12.5px',
+        fontStyle: 'bold',
+        color: '#ecd7bb',
+      })
+      .setOrigin(0.5)
+      .setDepth(152);
+    this.modalItems.push(title, subtitle);
 
     const unlocked = getUnlockedPets(loadSave().level);
-    const activeKeys = [...this.petKeys];
+    const activeKeys = this.petKeys.slice(0, 3);
 
-    const cols = 4;
-    const cardW = 195;
-    const cardH = 105;
-    const startX = W / 2 - 325;
-    const startY = H / 2 - 170;
-
-    const cards: Phaser.GameObjects.Container[] = [];
-
-    const redrawCards = () => {
-      cards.forEach((c) => c.destroy());
-      cards.length = 0;
-
-      unlocked.forEach((p, idx) => {
-        const col = idx % cols;
-        const row = Math.floor(idx / cols);
-        const cx = startX + col * 215;
-        const cy = startY + row * 120;
-        const c = this.add.container(cx, cy).setDepth(82);
-        const isActive = activeKeys.includes(p.key);
-
-        const bg = this.add.graphics();
-        bg.fillStyle(isActive ? 0x2e1a47 : 0x3d2715, 1);
-        bg.fillRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 12);
-        bg.lineStyle(2.5, isActive ? 0xffd54f : 0x8a5b23, 1);
-        bg.strokeRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 12);
-
-        const img = this.add.image(-cardW / 2 + 34, 0, 'pet_' + p.key).setScale(0.85);
-        const name = this.add.text(-cardW / 2 + 70, -32, p.name, {
+    if (unlocked.length === 0) {
+      const emptyContainer = this.add.container(W / 2, H / 2 - 10).setDepth(152);
+      const emptyIcon = this.add.text(0, -44, '🐾', { fontSize: '48px' }).setOrigin(0.5);
+      const emptyTitle = this.add
+        .text(0, 12, 'No Companions Rescued Yet!', {
           fontFamily: FONT,
-          fontSize: '15px',
+          fontSize: '22px',
           fontStyle: 'bold',
-          color: isActive ? '#ffea75' : '#ffffff',
-        });
-        const role = this.add.text(-cardW / 2 + 70, -12, p.role, {
+          color: '#ffdd77',
+        })
+        .setOrigin(0.5);
+      const emptyDesc = this.add
+        .text(0, 48, 'Clear Adventure stages to rescue & welcome woodland companions into your playground.', {
           fontFamily: FONT,
-          fontSize: '11px',
-          color: '#ffd54f',
-        });
-        const status = this.add.text(-cardW / 2 + 70, 16, isActive ? '✓ ACTIVE' : '+ SELECT', {
+          fontSize: '14px',
+          color: '#cbd5e1',
+          align: 'center',
+          wordWrap: { width: 520 },
+        })
+        .setOrigin(0.5);
+      emptyContainer.add([emptyIcon, emptyTitle, emptyDesc]);
+      this.modalItems.push(emptyContainer);
+    } else {
+      const box = { x: px0 + 20, y: py0 + 68, w: pw - 40, h: 332 };
+      const playground = new CompanionPlayground3D(
+        this,
+        box,
+        unlocked.map((p) => ({ key: p.key, name: p.name, role: p.role })),
+        activeKeys,
+        152.0
+      );
+      playground.update(0.016);
+      this.shopHabitat3D = playground;
+
+      // Wooden frame around the 3D playground meadow
+      const frame = this.add.graphics().setDepth(153);
+      frame.lineStyle(4, 0x7c4920, 1);
+      frame.strokeRoundedRect(box.x - 2, box.y - 2, box.w + 4, box.h + 4, 12);
+      frame.lineStyle(1.5, 0xd4a034, 0.85);
+      frame.strokeRoundedRect(box.x, box.y, box.w, box.h, 10);
+      this.modalItems.push(frame);
+
+      // Live hover/info badge in the top-left of the playground
+      const infoBg = this.add.graphics().setDepth(153);
+      infoBg.fillStyle(0x1f1108, 0.82);
+      infoBg.fillRoundedRect(box.x + 12, box.y + 10, 350, 30, 15);
+      infoBg.lineStyle(1.5, 0xd4a034, 0.8);
+      infoBg.strokeRoundedRect(box.x + 12, box.y + 10, 350, 30, 15);
+      const infoTxt = this.add
+        .text(box.x + 26, box.y + 25, 'Hover or click any pet in the meadow!', {
           fontFamily: FONT,
           fontSize: '12px',
           fontStyle: 'bold',
-          color: isActive ? '#86efac' : '#cbd5e1',
-        });
+          color: '#fef3c7',
+        })
+        .setOrigin(0, 0.5)
+        .setDepth(154);
+      this.modalItems.push(infoBg, infoTxt);
 
-        c.add([bg, img, name, role, status]);
-        c.setSize(cardW, cardH).setInteractive({ useHandCursor: true });
-        c.on('pointerdown', () => {
-          if (isActive) {
-            const pos = activeKeys.indexOf(p.key);
-            activeKeys.splice(pos, 1);
-          } else {
-            if (activeKeys.length >= 3) {
-              return this.toast('Maximum 3 companions allowed! Deselect one first.');
-            }
-            activeKeys.push(p.key);
+      // Interactive hit zone over the 3D playground
+      const hitZone = this.add
+        .zone(box.x + box.w / 2, box.y + box.h / 2, box.w, box.h)
+        .setDepth(153.5)
+        .setInteractive({ useHandCursor: true });
+      this.modalItems.push(hitZone);
+
+      const pillRefs: Phaser.GameObjects.Container[] = [];
+      const slotRefs: Phaser.GameObjects.Container[] = [];
+
+      const togglePet = (key: string) => {
+        const idx = activeKeys.indexOf(key);
+        if (idx >= 0) {
+          activeKeys.splice(idx, 1);
+        } else {
+          if (activeKeys.length >= 3) {
+            return this.toast('Maximum 3 companions allowed in the Aviary! Deselect one first.');
           }
-          redrawCards();
+          activeKeys.push(key);
+          playground.triggerHop(key);
+        }
+        playground.setActiveKeys(activeKeys);
+        redrawStripAndSlots();
+      };
+
+      hitZone.on('pointermove', (ptr: Phaser.Input.Pointer) => {
+        const picked = playground.pickPetAtScreenPos(ptr.x, ptr.y);
+        if (picked) {
+          playground.setHoveredKey(picked.key);
+          const inTeam = activeKeys.includes(picked.key);
+          infoTxt.setText(`${picked.name} • ${picked.role}${inTeam ? ' (Active)' : ''}`);
+        } else {
+          playground.setHoveredKey(null);
+          infoTxt.setText('Hover or click any pet in the meadow!');
+        }
+      });
+      hitZone.on('pointerout', () => {
+        playground.setHoveredKey(null);
+        infoTxt.setText('Hover or click any pet in the meadow!');
+      });
+      hitZone.on('pointerdown', (ptr: Phaser.Input.Pointer) => {
+        const picked = playground.pickPetAtScreenPos(ptr.x, ptr.y);
+        if (picked) togglePet(picked.key);
+      });
+
+      const redrawStripAndSlots = () => {
+        pillRefs.forEach((c) => c.destroy());
+        pillRefs.length = 0;
+        slotRefs.forEach((c) => c.destroy());
+        slotRefs.length = 0;
+
+        // 2-row compact pet pill strip below the meadow
+        const cols = Math.min(12, Math.max(1, Math.ceil(unlocked.length / 2)));
+        const pillGap = 6;
+        const availW = pw - 44;
+        const pillW = Math.min(110, Math.floor((availW - pillGap * (cols - 1)) / cols));
+        const pillH = 26;
+        const row0Count = Math.min(cols, unlocked.length);
+        const startX0 = W / 2 - (row0Count * pillW + (row0Count - 1) * pillGap) / 2 + pillW / 2;
+
+        unlocked.forEach((p, idx) => {
+          const row = Math.floor(idx / cols);
+          const col = idx % cols;
+          const rowCount = row === 0 ? row0Count : unlocked.length - cols;
+          const rowStartX = W / 2 - (rowCount * pillW + (rowCount - 1) * pillGap) / 2 + pillW / 2;
+          const px = (row === 0 ? startX0 : rowStartX) + col * (pillW + pillGap);
+          const py = py0 + 422 + row * 32;
+          const isActive = activeKeys.includes(p.key);
+
+          const pc = this.add.container(px, py).setDepth(153);
+          const pbg = this.add.graphics();
+          pbg.fillStyle(isActive ? 0xd97706 : 0x26150a, 0.95);
+          pbg.fillRoundedRect(-pillW / 2, -pillH / 2, pillW, pillH, 13);
+          pbg.lineStyle(1.5, isActive ? 0xfef08a : 0x8a5b23, 0.95);
+          pbg.strokeRoundedRect(-pillW / 2, -pillH / 2, pillW, pillH, 13);
+
+          const ptxt = this.add
+            .text(0, 0, `${isActive ? '✓ ' : ''}${p.name}`, {
+              fontFamily: FONT,
+              fontSize: '10.5px',
+              fontStyle: 'bold',
+              color: isActive ? '#ffffff' : '#e2d4be',
+            })
+            .setOrigin(0.5);
+          if (ptxt.width > pillW - 12) ptxt.setScale((pillW - 12) / ptxt.width);
+
+          pc.add([pbg, ptxt]);
+          pc.setSize(pillW, pillH).setInteractive({ useHandCursor: true });
+          pc.on('pointerover', () => {
+            playground.setHoveredKey(p.key);
+            infoTxt.setText(`${p.name} • ${p.role}${isActive ? ' (Active)' : ''}`);
+          });
+          pc.on('pointerout', () => {
+            playground.setHoveredKey(null);
+            infoTxt.setText('Hover or click any pet in the meadow!');
+          });
+          pc.on('pointerdown', () => togglePet(p.key));
+          pillRefs.push(pc);
+          this.modalItems.push(pc);
         });
 
-        cards.push(c);
-        this.modalItems.push(c);
-      });
-    };
-    redrawCards();
+        // Bottom 3 Active Aviary Team Slots
+        const slotW = 240;
+        const slotH = 52;
+        const slotGap = 14;
+        const slotsStartX = px0 + 36 + slotW / 2;
+        const slotY = py0 + ph - 52;
 
-    // Confirm button
-    const confirmBtn = this.add.container(W / 2, H / 2 + ph / 2 - 40).setDepth(83);
+        for (let sIdx = 0; sIdx < 3; sIdx++) {
+          const sx = slotsStartX + sIdx * (slotW + slotGap);
+          const sc = this.add.container(sx, slotY).setDepth(153);
+          const k = activeKeys[sIdx];
+          const def = k ? unlocked.find((u) => u.key === k) : undefined;
+
+          const sbg = this.add.graphics();
+          sbg.fillStyle(def ? 0x2e1a47 : 0x221309, 0.95);
+          sbg.fillRoundedRect(-slotW / 2, -slotH / 2, slotW, slotH, 12);
+          sbg.lineStyle(2, def ? 0xffd54f : 0x6b4724, 0.95);
+          sbg.strokeRoundedRect(-slotW / 2, -slotH / 2, slotW, slotH, 12);
+
+          const label = this.add
+            .text(-slotW / 2 + 12, -10, def ? `AVIARY SLOT ${sIdx + 1}` : `EMPTY SLOT ${sIdx + 1}`, {
+              fontFamily: FONT,
+              fontSize: '9.5px',
+              fontStyle: 'bold',
+              color: def ? '#fde047' : '#9c856b',
+            })
+            .setOrigin(0, 0.5);
+
+          const main = this.add
+            .text(-slotW / 2 + 12, 9, def ? `${def.name} — ${def.role}` : 'Click a pet above to add', {
+              fontFamily: FONT,
+              fontSize: '11.5px',
+              fontStyle: 'bold',
+              color: def ? '#ffffff' : '#7a634b',
+            })
+            .setOrigin(0, 0.5);
+          if (main.width > slotW - 44) main.setScale((slotW - 44) / main.width);
+
+          sc.add([sbg, label, main]);
+          if (def) {
+            const rm = this.add
+              .text(slotW / 2 - 16, 0, '✕', {
+                fontFamily: FONT,
+                fontSize: '13px',
+                fontStyle: 'bold',
+                color: '#fca5a5',
+              })
+              .setOrigin(0.5);
+            sc.add(rm);
+            sc.setSize(slotW, slotH).setInteractive({ useHandCursor: true });
+            sc.on('pointerdown', () => togglePet(def.key));
+          }
+          slotRefs.push(sc);
+          this.modalItems.push(sc);
+        }
+      };
+
+      redrawStripAndSlots();
+    }
+
+    // Confirm button on bottom right
+    const confirmBtn = this.add.container(px0 + pw - 148, py0 + ph - 52).setDepth(153);
     const cbg = this.add.graphics();
     cbg.fillStyle(0x6a1b9a, 1);
-    cbg.fillRoundedRect(-120, -22, 240, 44, 22);
+    cbg.fillRoundedRect(-116, -24, 232, 48, 24);
     cbg.lineStyle(3, 0xffd54f, 1);
-    cbg.strokeRoundedRect(-120, -22, 240, 44, 22);
-    const ctxt = this.add.text(0, 0, 'SAVE COMPANIONS', {
-      fontFamily: FONT,
-      fontSize: '18px',
-      fontStyle: 'bold',
-      color: '#ffea75',
-      stroke: '#240733',
-      strokeThickness: 3,
-    }).setOrigin(0.5);
+    cbg.strokeRoundedRect(-116, -24, 232, 48, 24);
+    const ctxt = this.add
+      .text(0, 0, 'SAVE AVIARY TEAM', {
+        fontFamily: FONT,
+        fontSize: '17px',
+        fontStyle: 'bold',
+        color: '#ffea75',
+        stroke: '#240733',
+        strokeThickness: 3,
+      })
+      .setOrigin(0.5);
     confirmBtn.add([cbg, ctxt]);
-    confirmBtn.setSize(240, 44).setInteractive({ useHandCursor: true });
+    confirmBtn.setSize(232, 48).setInteractive({ useHandCursor: true });
     confirmBtn.on('pointerdown', () => {
       this.petKeys = activeKeys.slice(0, 3);
       this.pets.forEach((p) => p.destroy());
@@ -6254,11 +12978,13 @@ export class AviaryScene extends Phaser.Scene {
     });
     this.modalItems.push(confirmBtn);
 
-    const closeBtn = this.add.container(W / 2 + pw / 2 - 32, H / 2 - ph / 2 + 32).setDepth(83);
+    const closeBtn = this.add.container(px0 + pw - 28, py0 + 28).setDepth(153);
     const clbg = this.add.graphics();
     clbg.fillStyle(0xb71c1c, 1);
     clbg.fillCircle(0, 0, 18);
-    const clx = this.add.text(0, 0, '✕', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#ffffff' }).setOrigin(0.5);
+    clbg.lineStyle(2, 0xffcdd2, 1);
+    clbg.strokeCircle(0, 0, 18);
+    const clx = this.add.text(0, 0, '✕', { fontFamily: FONT, fontSize: '18px', fontStyle: 'bold', color: '#ffffff' }).setOrigin(0.5);
     closeBtn.add([clbg, clx]);
     closeBtn.setSize(36, 36).setInteractive({ useHandCursor: true });
     closeBtn.on('pointerdown', () => this.closeModal());
@@ -6557,23 +13283,24 @@ export class AviaryScene extends Phaser.Scene {
           action: () => {
             const sx = Phaser.Math.Between(200, W - 200);
             this.dropFood(sx, 70);
-            this.floatText(sx, 75, '🌾 Seeds!', '#86efac', '#14532d');
+            const foodName = this.quality === 1 ? '🥖 Breadcrumb!' : this.quality === 2 ? '🍁 Maple Seed!' : '🐛 Golden Grub!';
+            this.floatText(sx, 75, foodName, '#86efac', '#14532d');
             refreshBubbles();
           },
         },
-        // 7. Gourmet Berries
+        // 7. Golden Protein Grubs
         {
-          title: '🍓 Gourmet Forest Berries',
+          title: '🐛 Golden Protein Grubs',
           targetStr: 'Target: Growing Fledglings & Gourmet Birds',
-          descStr: 'Nutrient-rich berries for rapid bird growth and vitality!',
-          icon: FOOD_TEX[2] ?? 'seed',
+          descStr: 'Plump golden grubs on leaf gliders & dandelion parasols!',
+          icon: FOOD_TEX[2] ?? 'grub_leaf',
           scale: 1.9,
           owned: true,
           limitReached: activeFoodCount >= this.maxFood,
           action: () => {
             const sx = Phaser.Math.Between(200, W - 200);
             this.dropFood(sx, 70, true, 3);
-            this.floatText(sx, 75, '🍓 Gourmet Berries!', '#f43f5e', '#881337');
+            this.floatText(sx, 75, '🐛 Golden Grub!', '#facc15', '#713f12');
             refreshBubbles();
           },
         },
@@ -6850,11 +13577,15 @@ export class AviaryScene extends Phaser.Scene {
     hunter.fullness = 100;
     this.burst(prey.spr.x, prey.spr.y, 0x0b5394, 18);
 
-    // Tree Creeper special beetle drop
-    if (hunter.species.key === 'tree_creeper') {
+    // World 3 beetle-dropping predators
+    if (
+      hunter.species.key === 'forest_falcon' ||
+      hunter.species.key === 'mantis' ||
+      hunter.species.key === 'horned_frog' ||
+      hunter.species.key === 'tree_monitor'
+    ) {
       this.dropCoin(hunter.spr.x, hunter.spr.y + 15, 150, 'drop_beetle');
-      this.floatText(hunter.spr.x, hunter.spr.y - 40, '🪲 +Golden Beetle!', '#f59e0b', '#78350f');
-      this.toast('The Tree Creeper crunched a feeder chick and dropped a Golden Tree Beetle (150c)!');
+      this.toast(`The ${hunter.species.name} hunted a chick and dropped an Orchid Moth (150c)!`);
       return;
     }
 
@@ -6905,12 +13636,12 @@ export class AviaryScene extends Phaser.Scene {
     playEggDropSound();
     if (this.sandbox) {
       this.dropGem(toucan.spr.x, toucan.spr.y + 15, 6, 'drop_pearl');
-      this.floatText(toucan.spr.x, toucan.spr.y - 35, '🦪 +6 Gems!', '#38bdf8', '#0f172a');
-      this.toast('Rainbow Toucan munched a Golden Tree Beetle and dropped a Forest Pearl (6 Gems)!');
+      this.floatText(toucan.spr.x, toucan.spr.y - 35, '🔶 +6 Gems!', '#f59e0b', '#78350f');
+      this.toast(`${toucan.species.name} munched an Orchid Moth and dropped Sun Amber (6 Gems)!`);
     } else {
       this.dropCoin(toucan.spr.x, toucan.spr.y + 15, 500, 'drop_pearl');
-      this.floatText(toucan.spr.x, toucan.spr.y - 35, '🦪 +Forest Pearl!', '#38bdf8', '#0f172a');
-      this.toast('Rainbow Toucan munched a Golden Tree Beetle and dropped a Forest Pearl (500c)!');
+      this.floatText(toucan.spr.x, toucan.spr.y - 35, '🔶 +Sun Amber!', '#f59e0b', '#78350f');
+      this.toast(`${toucan.species.name} munched an Orchid Moth and dropped Sun Amber (500c)!`);
     }
   }
 
@@ -6949,48 +13680,103 @@ export class AviaryScene extends Phaser.Scene {
 
   openPetStoreModal() {
     this.modal = true;
-    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.75).setDepth(80).setInteractive();
+    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.78).setDepth(150).setInteractive();
     this.modalItems.push(shade);
 
     const pw = 1160;
-    const ph = 630;
-    const panel = this.add.graphics().setDepth(81);
-    // Outer wooden frame with gold inlay
-    panel.fillStyle(0x28160a, 1);
-    panel.fillRoundedRect(W / 2 - pw / 2, H / 2 - ph / 2, pw, ph, 24);
-    panel.lineStyle(5, 0xd4a034, 1);
-    panel.strokeRoundedRect(W / 2 - pw / 2, H / 2 - ph / 2, pw, ph, 24);
-    panel.lineStyle(2, 0x8a5b23, 1);
-    panel.strokeRoundedRect(W / 2 - pw / 2 + 6, H / 2 - ph / 2 + 6, pw - 12, ph - 12, 18);
+    const ph = 640;
+    const px0 = W / 2 - pw / 2;
+    const py0 = H / 2 - ph / 2;
+    const panel = this.add.graphics().setDepth(151);
 
-    // Decorative header ribbon
-    panel.fillStyle(0x421f0b, 1);
-    panel.fillRoundedRect(W / 2 - 320, H / 2 - ph / 2 + 14, 640, 56, 16);
+    // Outer walnut & brass shop frame
+    panel.fillStyle(0x2f1b0e, 1);
+    panel.fillRoundedRect(px0, py0, pw, ph, 24);
+    // Warm sunlit cream-plaster upper shop wall (high contrast for 3D cages & birds)
+    panel.fillStyle(0xf3e7cf, 1);
+    panel.fillRoundedRect(px0 + 12, py0 + 12, pw - 24, ph - 24, 18);
+    // Subtle warm vertical wallpaper stripes
+    panel.fillStyle(0xead9b9, 0.65);
+    for (let wx = px0 + 24; wx < px0 + pw - 24; wx += 44) {
+      panel.fillRect(wx, py0 + 16, 18, ph - 120);
+    }
+    // Lower timber wainscoting & dark oak shop counter
+    panel.fillStyle(0x6e4220, 1);
+    panel.fillRect(px0 + 12, py0 + ph - 148, pw - 24, 72);
+    panel.lineStyle(2, 0x4a2a11, 0.85);
+    for (let wx = px0 + 36; wx < px0 + pw - 36; wx += 58) {
+      panel.strokeRoundedRect(wx, py0 + ph - 140, 44, 56, 6);
+    }
+    panel.fillStyle(0x3a200e, 1);
+    panel.fillRoundedRect(px0 + 12, py0 + ph - 82, pw - 24, 70, { tl: 0, tr: 0, bl: 18, br: 18 });
+    panel.fillStyle(0x8c5527, 1);
+    panel.fillRect(px0 + 12, py0 + ph - 88, pw - 24, 10);
+
+    // Sunlit arched shopfront window on the right wall behind the counter
+    const winX = px0 + 915;
+    const winY = py0 + 292;
+    const winW = 205;
+    const winH = 160;
+    panel.fillStyle(0x7dd3fc, 0.88);
+    panel.fillRoundedRect(winX, winY, winW, winH, { tl: 95, tr: 95, bl: 10, br: 10 });
+    panel.fillStyle(0xbae6fd, 0.7);
+    panel.fillRoundedRect(winX + 8, winY + 75, winW - 16, winH - 83, 6);
+    // Soft green garden foliage outside window
+    panel.fillStyle(0x4ade80, 0.65);
+    panel.fillCircle(winX + 46, winY + winH - 18, 34);
+    panel.fillCircle(winX + 102, winY + winH - 22, 40);
+    panel.fillCircle(winX + 160, winY + winH - 16, 32);
+    // Window frame & mullions
+    panel.lineStyle(6, 0x4b2b13, 1);
+    panel.strokeRoundedRect(winX, winY, winW, winH, { tl: 95, tr: 95, bl: 10, br: 10 });
+    panel.lineStyle(3, 0x4b2b13, 0.95);
+    panel.lineBetween(winX + winW / 2, winY, winX + winW / 2, winY + winH);
+    panel.lineBetween(winX, winY + 84, winX + winW, winY + 84);
+
+    // Hanging brass pendant lamps with warm light pools
+    for (const lx of [px0 + 165, px0 + 995]) {
+      panel.lineStyle(2.5, 0x2a180b, 1);
+      panel.lineBetween(lx, py0 + 14, lx, py0 + 40);
+      panel.fillStyle(0xfef08a, 0.24);
+      panel.fillCircle(lx, py0 + 72, 62);
+      panel.fillStyle(0xd97706, 1);
+      panel.fillTriangle(lx - 18, py0 + 50, lx + 18, py0 + 50, lx, py0 + 34);
+    }
+
+    // Outer brass/gold shop frame
+    panel.lineStyle(5, 0xd4a034, 1);
+    panel.strokeRoundedRect(px0, py0, pw, ph, 24);
+    panel.lineStyle(2, 0x8a5b23, 1);
+    panel.strokeRoundedRect(px0 + 6, py0 + 6, pw - 12, ph - 12, 18);
+
+    // Decorative wooden signboard header
+    panel.fillStyle(0x3a1c0a, 0.98);
+    panel.fillRoundedRect(W / 2 - 310, py0 + 14, 620, 56, 16);
     panel.lineStyle(3, 0xf1c40f, 1);
-    panel.strokeRoundedRect(W / 2 - 320, H / 2 - ph / 2 + 14, 640, 56, 16);
+    panel.strokeRoundedRect(W / 2 - 310, py0 + 14, 620, 56, 16);
     this.modalItems.push(panel);
 
     const title = this.add
-      .text(W / 2, H / 2 - ph / 2 + 34, 'BIRD EMPORIUM', {
+      .text(W / 2, py0 + 33, 'BIRD EMPORIUM', {
         fontFamily: FONT,
-        fontSize: '32px',
+        fontSize: '30px',
         fontStyle: 'bold',
         color: '#ffdd77',
         stroke: '#1a0d05',
         strokeThickness: 5,
       })
       .setOrigin(0.5)
-      .setDepth(82);
+      .setDepth(152);
 
     const subtitle = this.add
       .text(
         W / 2,
-        H / 2 - ph / 2 + 55,
+        py0 + 56,
         `Clara's Sanctuary Market • Rotates in ${getTimeUntilNextStoreRotation()} • Exotic Species & Daily Color Mutations`,
-        { fontFamily: FONT, fontSize: '12.5px', fontStyle: 'bold', color: '#ecd7bb' }
+        { fontFamily: FONT, fontSize: '12px', fontStyle: 'bold', color: '#ecd7bb' }
       )
       .setOrigin(0.5)
-      .setDepth(82);
+      .setDepth(152);
 
     this.modalItems.push(title, subtitle);
 
@@ -7001,39 +13787,39 @@ export class AviaryScene extends Phaser.Scene {
       'Look out for rare daily mutations: Color-Changing Rainbow, Spectral Translucent, or Royal Gold feathers!',
       'The Golden Phoenix blesses the entire aviary with sacred 500c Solar Embers!',
       'Great Horned Owls hunt carnivore birds and drop giant gem treasure chests!',
-      'The Elixir of Growth immediately matures all young fledglings in your flock!',
+      'A sack of Golden Birdseed immediately matures all young fledglings in your flock!',
       'A new sanctuary wallpaper gives your aviary that majestic wild atmosphere!',
       'Canaries sing uplifting melodies that inspire everyone around them to drop coins!',
     ];
     let quoteIndex = Phaser.Math.Between(0, keeperQuotes.length - 1);
 
     // Gem Vault display reference for live updates
-    const gemVaultBox = this.add.graphics().setDepth(82);
+    const gemVaultBox = this.add.graphics().setDepth(152);
     gemVaultBox.fillStyle(0x1a0f07, 0.95);
-    gemVaultBox.fillRoundedRect(W / 2 - 160, H / 2 + ph / 2 - 58, 320, 44, 22);
+    gemVaultBox.fillRoundedRect(W / 2 - 160, py0 + ph - 62, 320, 44, 22);
     gemVaultBox.lineStyle(3, 0xf1c40f, 1);
-    gemVaultBox.strokeRoundedRect(W / 2 - 160, H / 2 + ph / 2 - 58, 320, 44, 22);
+    gemVaultBox.strokeRoundedRect(W / 2 - 160, py0 + ph - 62, 320, 44, 22);
     this.modalItems.push(gemVaultBox);
 
-    const gemIconMain = this.add.image(W / 2 - 115, H / 2 + ph / 2 - 36, 'gem').setScale(1.1).setDepth(83);
+    const gemIconMain = this.add.image(W / 2 - 115, py0 + ph - 40, 'gem').setScale(1.1).setDepth(153);
     const gemText = this.add
-      .text(W / 2 - 85, H / 2 + ph / 2 - 36, `${this.gems.toLocaleString()} GEMS`, {
+      .text(W / 2 - 85, py0 + ph - 40, `${this.gems.toLocaleString()} GEMS`, {
         fontFamily: FONT,
         fontSize: '20px',
         fontStyle: 'bold',
         color: '#ffea75',
       })
       .setOrigin(0, 0.5)
-      .setDepth(83);
+      .setDepth(153);
     this.modalItems.push(gemIconMain, gemText);
 
     // + BUY GEMS Button on bottom-right of bottom bar
-    const getGemsBtn = this.add.container(W / 2 + 250, H / 2 + ph / 2 - 36).setDepth(82);
+    const getGemsBtn = this.add.container(px0 + pw - 110, py0 + ph - 40).setDepth(152);
     const ggbg = this.add.graphics();
     ggbg.fillStyle(0x2e7d32, 1);
-    ggbg.fillRoundedRect(-70, -20, 140, 40, 20);
+    ggbg.fillRoundedRect(-74, -20, 148, 40, 20);
     ggbg.lineStyle(2, 0xa5d6a7, 1);
-    ggbg.strokeRoundedRect(-70, -20, 140, 40, 20);
+    ggbg.strokeRoundedRect(-74, -20, 148, 40, 20);
     const ggtxt = this.add
       .text(0, 0, '+ GET GEMS', {
         fontFamily: FONT,
@@ -7043,12 +13829,12 @@ export class AviaryScene extends Phaser.Scene {
       })
       .setOrigin(0.5);
     getGemsBtn.add([ggbg, ggtxt]);
-    getGemsBtn.setSize(140, 40).setInteractive({ useHandCursor: true });
+    getGemsBtn.setSize(148, 40).setInteractive({ useHandCursor: true });
     getGemsBtn.on('pointerdown', () => this.openGemModal());
     this.modalItems.push(getGemsBtn);
 
-    // Purple BACK button matching Insaniquarium's Fish Emporium
-    const backBtn = this.add.container(W / 2 - pw / 2 + 95, H / 2 + ph / 2 - 36).setDepth(82);
+    // Purple BACK button
+    const backBtn = this.add.container(px0 + 110, py0 + ph - 40).setDepth(152);
     const bbg = this.add.graphics();
     bbg.fillStyle(0x6a1b9a, 1);
     bbg.fillRoundedRect(-75, -22, 150, 44, 22);
@@ -7083,48 +13869,55 @@ export class AviaryScene extends Phaser.Scene {
     backBtn.on('pointerdown', () => this.closeModal());
     this.modalItems.push(backBtn);
 
-    // Center Grotto: Clara the Sanctuary Warden & speech bubble
-    const claraX = W / 2 - 130;
-    const claraY = H / 2 + 70;
-    const clara = this.add.image(claraX, claraY, 'emporium_keeper').setScale(1.15).setDepth(82);
+    // Clara the Sanctuary Warden at the right-side counter
+    const claraX = px0 + 1055;
+    const claraY = py0 + 448;
+    const clara = this.add.image(claraX, claraY, 'emporium_keeper').setScale(1.1).setDepth(152);
     clara.setInteractive({ useHandCursor: true });
 
-    // Speech bubble for Clara
-    const bubbleW = 340;
-    const bubbleH = 110;
-    const bubbleX = claraX + 230;
-    const bubbleY = claraY - 15;
-    const bubble = this.add.graphics().setDepth(82);
-    bubble.fillStyle(0xfffdf6, 1);
-    bubble.fillRoundedRect(-bubbleW / 2, -bubbleH / 2, bubbleW, bubbleH, 16);
-    bubble.lineStyle(3, 0xcaa060, 1);
-    bubble.strokeRoundedRect(-bubbleW / 2, -bubbleH / 2, bubbleW, bubbleH, 16);
-    // Speech bubble tail
-    bubble.fillTriangle(-bubbleW / 2, 10, -bubbleW / 2, -10, -bubbleW / 2 - 18, 0);
-    bubble.lineBetween(-bubbleW / 2, -10, -bubbleW / 2 - 18, 0);
-    bubble.lineBetween(-bubbleW / 2, 10, -bubbleW / 2 - 18, 0);
+    // Soft, clean storybook speech bubble above-left of Clara
+    const bubbleW = 248;
+    const bubbleH = 88;
+    const bubbleX = px0 + 960;
+    const bubbleY = py0 + 332;
+    const bubble = this.add.graphics().setDepth(152);
+    // Soft ambient shadow
+    bubble.fillStyle(0x2a1507, 0.14);
+    bubble.fillRoundedRect(-bubbleW / 2 + 3, -bubbleH / 2 + 4, bubbleW, bubbleH, 18);
+    // Warm ivory speech bubble + subtle thin border
+    bubble.fillStyle(0xfffbf0, 0.98);
+    bubble.fillRoundedRect(-bubbleW / 2, -bubbleH / 2, bubbleW, bubbleH, 18);
+    bubble.lineStyle(1.5, 0xc8a97e, 0.95);
+    bubble.strokeRoundedRect(-bubbleW / 2, -bubbleH / 2, bubbleW, bubbleH, 18);
+    // Clean speech tail pointing toward Clara
+    bubble.fillStyle(0xfffbf0, 0.98);
+    bubble.fillTriangle(bubbleW / 2 - 28, bubbleH / 2 - 2, bubbleW / 2 - 10, bubbleH / 2 - 2, bubbleW / 2 + 4, bubbleH / 2 + 16);
+    bubble.lineStyle(1.5, 0xc8a97e, 0.95);
+    bubble.lineBetween(bubbleW / 2 - 28, bubbleH / 2, bubbleW / 2 + 4, bubbleH / 2 + 16);
+    bubble.lineBetween(bubbleW / 2 - 10, bubbleH / 2, bubbleW / 2 + 4, bubbleH / 2 + 16);
 
     const claraName = this.add
-      .text(0, -bubbleH / 2 + 18, 'CLARA THE SANCTUARY WARDEN', {
+      .text(-bubbleW / 2 + 16, -bubbleH / 2 + 13, 'CLARA', {
+        fontFamily: FONT,
+        fontSize: '10px',
+        fontStyle: 'bold',
+        color: '#b45309',
+      })
+      .setOrigin(0, 0.5);
+
+    const speechText = this.add
+      .text(0, 8, keeperQuotes[quoteIndex], {
         fontFamily: FONT,
         fontSize: '12px',
         fontStyle: 'bold',
-        color: '#a06015',
-      })
-      .setOrigin(0.5);
-
-    const speechText = this.add
-      .text(0, 10, keeperQuotes[quoteIndex], {
-        fontFamily: FONT,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#2a1a0f',
+        color: '#3b2313',
         align: 'center',
-        wordWrap: { width: bubbleW - 30 },
+        lineSpacing: 3,
+        wordWrap: { width: bubbleW - 28 },
       })
       .setOrigin(0.5);
 
-    const bubbleCont = this.add.container(bubbleX, bubbleY, [bubble, claraName, speechText]).setDepth(82);
+    const bubbleCont = this.add.container(bubbleX, bubbleY, [bubble, claraName, speechText]).setDepth(152);
     bubbleCont.setSize(bubbleW, bubbleH).setInteractive({ useHandCursor: true });
 
     const advanceQuote = () => {
@@ -7132,7 +13925,7 @@ export class AviaryScene extends Phaser.Scene {
       speechText.setText(keeperQuotes[quoteIndex]);
       this.tweens.add({
         targets: clara,
-        scaleY: 1.25,
+        scaleY: 1.2,
         duration: 120,
         yoyo: true,
       });
@@ -7141,19 +13934,18 @@ export class AviaryScene extends Phaser.Scene {
     bubbleCont.on('pointerdown', advanceQuote);
     this.modalItems.push(clara, bubbleCont);
 
-    // Alcove positions map (matching Insaniquarium reference layout):
-    // Left column: A (Top-Left), B (Mid-Left), Upgrade (Bottom-Left)
-    // Top row: C (Top 1), D (Top 2), E (Top 3), F (Top 4)
-    // Bottom-Right: Backdrop
+    // Balanced 2-shelf pet store layout:
+    // Top shelf: 4 large 3D bird habitats (C, D, E, F)
+    // Lower shelf: 2 large 3D bird habitats (A, B) + Elixir & Wallpaper counter displays
     const slotCoords: Record<string, { x: number; y: number; w: number; h: number }> = {
-      A: { x: W / 2 - pw / 2 + 105, y: H / 2 - ph / 2 + 145, w: 165, h: 125 },
-      B: { x: W / 2 - pw / 2 + 105, y: H / 2 - ph / 2 + 280, w: 165, h: 125 },
-      upgrade: { x: W / 2 - pw / 2 + 105, y: H / 2 - ph / 2 + 415, w: 165, h: 125 },
-      C: { x: W / 2 - 275, y: H / 2 - ph / 2 + 145, w: 165, h: 125 },
-      D: { x: W / 2 - 95, y: H / 2 - ph / 2 + 145, w: 165, h: 125 },
-      E: { x: W / 2 + 85, y: H / 2 - ph / 2 + 145, w: 165, h: 125 },
-      F: { x: W / 2 + 265, y: H / 2 - ph / 2 + 145, w: 165, h: 125 },
-      backdrop: { x: W / 2 + pw / 2 - 105, y: H / 2 - ph / 2 + 280, w: 175, h: 155 },
+      C: { x: px0 + 165, y: py0 + 175, w: 235, h: 168 },
+      D: { x: px0 + 435, y: py0 + 175, w: 235, h: 168 },
+      E: { x: px0 + 705, y: py0 + 175, w: 235, h: 168 },
+      F: { x: px0 + 975, y: py0 + 175, w: 235, h: 168 },
+      A: { x: px0 + 150, y: py0 + 402, w: 220, h: 168 },
+      B: { x: px0 + 385, y: py0 + 402, w: 220, h: 168 },
+      upgrade: { x: px0 + 578, y: py0 + 402, w: 136, h: 168 },
+      backdrop: { x: px0 + 728, y: py0 + 402, w: 136, h: 168 },
     };
 
     const rarityBadgeColors: Record<string, number> = {
@@ -7173,81 +13965,151 @@ export class AviaryScene extends Phaser.Scene {
     };
 
     const emporiumSlots = getDailyEmporiumSlots();
+    const habitatSlots: ShopHabitatSlot[] = [];
+
+    // Chunky oak display shelves & top hanging beam
+    const storeDecor = this.add.graphics().setDepth(151.5);
+    // Top timber beam for hanging bird cages
+    storeDecor.fillStyle(0x4b2a11, 1);
+    storeDecor.fillRect(px0 + 18, py0 + 68, pw - 36, 12);
+    storeDecor.fillStyle(0x78441d, 1);
+    storeDecor.fillRect(px0 + 18, py0 + 68, pw - 36, 4);
+
+    const drawShelf = (sx: number, sy: number, sw: number) => {
+      storeDecor.fillStyle(0x2c1608, 0.32);
+      storeDecor.fillRoundedRect(sx, sy + 14, sw, 10, 4);
+      storeDecor.fillStyle(0x8a5125, 1);
+      storeDecor.fillRoundedRect(sx, sy, sw, 10, 4);
+      storeDecor.fillStyle(0x5c3314, 1);
+      storeDecor.fillRoundedRect(sx, sy + 8, sw, 10, 3);
+      for (const bx of [sx + 38, sx + sw - 52]) {
+        storeDecor.fillStyle(0x47260e, 1);
+        storeDecor.fillTriangle(bx, sy + 18, bx + 16, sy + 18, bx + 8, sy + 34);
+      }
+    };
+    drawShelf(px0 + 36, py0 + 214, pw - 72);
+    drawShelf(px0 + 36, py0 + 441, 825);
+    this.modalItems.push(storeDecor);
+
+    const drawBrassChain = (cx: number, topY: number, bottomY: number) => {
+      storeDecor.fillStyle(0x8a5b23, 1);
+      storeDecor.fillCircle(cx, topY + 2, 4);
+      for (let ly = topY + 4; ly < bottomY; ly += 8) {
+        storeDecor.lineStyle(2.2, 0xd4a034, 1);
+        storeDecor.strokeRoundedRect(cx - 2.5, ly, 5, 6, 2);
+      }
+    };
 
     // Render each alcove
     emporiumSlots.forEach((slot) => {
       const pos = slotCoords[slot.id];
       if (!pos) return;
 
-      const card = this.add.container(pos.x, pos.y).setDepth(82);
+      const card = this.add.container(pos.x, pos.y).setDepth(152.5);
 
-      // Deep niche / arched alcove
       const badgeKey = slot.badge || 'ITEM';
       const bColor = rarityBadgeColors[badgeKey] ?? 0x558b2f;
       const abg = this.add.graphics();
-      abg.fillStyle(0x190d05, 0.95);
-      abg.fillRoundedRect(-pos.w / 2, -pos.h / 2, pos.w, pos.h, 14);
-      abg.lineStyle(2.5, bColor, 1);
-      abg.strokeRoundedRect(-pos.w / 2, -pos.h / 2, pos.w, pos.h, 14);
+      const spKey = slot.speciesKey ?? 'sparrow';
+      const habitatKind = slot.category === 'bird' ? getHabitatKindForKey(spKey, true) : undefined;
+      const isHangingCage = habitatKind === 'bird_cage';
 
-      // Category / Rarity pill
+      // Unified brass-trimmed wooden shelf nameplate for ALL store items (no boxy squares!)
+      storeDecor.fillStyle(0x2a1609, 0.96);
+      storeDecor.fillRoundedRect(pos.x - pos.w / 2 + 12, pos.y + pos.h / 2 - 46, pos.w - 24, 52, 9);
+      abg.lineStyle(2, 0xd4a034, 0.95);
+      abg.strokeRoundedRect(-pos.w / 2 + 12, pos.h / 2 - 46, pos.w - 24, 52, 9);
+
+      if (slot.category === 'bird') {
+        if (isHangingCage) {
+          // Hang bird cage on a brass chain from the beam/shelf above!
+          const anchorY = slot.id === 'A' || slot.id === 'B' ? py0 + 231 : py0 + 78;
+          drawBrassChain(pos.x, anchorY, pos.y - pos.h / 2 + 6);
+        } else {
+          // Terrariums / hutches rest solidly ON the wooden shelf plank
+          const shelfSurfaceY = slot.id === 'A' || slot.id === 'B' ? py0 + 443 : py0 + 216;
+          storeDecor.fillStyle(0x2a1507, 0.36);
+          storeDecor.fillEllipse(pos.x, shelfSurfaceY, 122, 14);
+        }
+      } else if (slot.category === 'upgrade') {
+        // Burlap sack of Golden Birdseed resting solidly ON the bottom wooden shelf (py0 + 441)
+        const sx = pos.x;
+        const shelfSurfaceY = py0 + 443;
+        const sy = shelfSurfaceY - 24;
+        storeDecor.fillStyle(0x2a1507, 0.36);
+        storeDecor.fillEllipse(sx, shelfSurfaceY, 64, 12);
+        // Sack body
+        storeDecor.fillStyle(0xb68952, 1);
+        storeDecor.fillRoundedRect(sx - 24, sy - 14, 48, 38, 14);
+        storeDecor.lineStyle(2, 0x7c5329, 1);
+        storeDecor.strokeRoundedRect(sx - 24, sy - 14, 48, 38, 14);
+        // Rolled burlap cuff & golden overflowing seeds
+        storeDecor.fillStyle(0xfbbf24, 1);
+        storeDecor.fillEllipse(sx, sy - 14, 34, 11);
+        storeDecor.fillStyle(0xfde047, 1);
+        storeDecor.fillCircle(sx - 6, sy - 16, 3.8);
+        storeDecor.fillCircle(sx + 6, sy - 15, 3.8);
+        storeDecor.fillCircle(sx, sy - 18, 4.2);
+        // Red twine bow around sack waist
+        storeDecor.fillStyle(0xb91c1c, 1);
+        storeDecor.fillRect(sx - 20, sy - 6, 40, 5);
+      } else if (slot.category === 'backdrop') {
+        // Framed wall painting hanging on a brass hook (no dark square box!)
+        const fx = pos.x;
+        const fy = pos.y - 14;
+        // Hanging wire & brass nail
+        storeDecor.lineStyle(1.8, 0x8a5b23, 1);
+        storeDecor.lineBetween(fx - 26, fy - 28, fx, fy - 42);
+        storeDecor.lineBetween(fx + 26, fy - 28, fx, fy - 42);
+        storeDecor.fillStyle(0xd4a034, 1);
+        storeDecor.fillCircle(fx, fy - 42, 3.5);
+        // Wooden picture frame
+        storeDecor.fillStyle(0x4b2b13, 1);
+        storeDecor.fillRoundedRect(fx - 46, fy - 30, 92, 62, 6);
+        storeDecor.lineStyle(2.5, 0xd4a034, 1);
+        storeDecor.strokeRoundedRect(fx - 46, fy - 30, 92, 62, 6);
+        // Miniature landscape preview matching the wallpaper theme
+        const isVolcanic = slot.name.includes('Volcanic');
+        const isBlossom = slot.name.includes('Blossom');
+        storeDecor.fillStyle(isVolcanic ? 0x3b1d4a : isBlossom ? 0x7dd3fc : 0x0284c7, 1);
+        storeDecor.fillRect(fx - 38, fy - 22, 76, 46);
+        if (isVolcanic) {
+          storeDecor.fillStyle(0x451a03, 1);
+          storeDecor.fillTriangle(fx - 38, fy + 24, fx + 38, fy + 24, fx, fy - 10);
+          storeDecor.fillStyle(0xf97316, 1);
+          storeDecor.fillTriangle(fx - 8, fy - 2, fx + 8, fy - 2, fx, fy - 12);
+          storeDecor.fillStyle(0xfde047, 0.9);
+          storeDecor.fillCircle(fx + 20, fy - 11, 7);
+        } else if (isBlossom) {
+          storeDecor.fillStyle(0x4ade80, 1);
+          storeDecor.fillRect(fx - 38, fy + 8, 76, 16);
+          storeDecor.fillStyle(0xf9a8d4, 1);
+          storeDecor.fillCircle(fx - 14, fy - 2, 14);
+          storeDecor.fillCircle(fx + 10, fy - 4, 16);
+        } else {
+          storeDecor.fillStyle(0x15803d, 1);
+          storeDecor.fillRect(fx - 38, fy + 4, 76, 20);
+          storeDecor.fillStyle(0x22c55e, 1);
+          storeDecor.fillCircle(fx - 16, fy + 2, 16);
+          storeDecor.fillCircle(fx + 14, fy, 18);
+        }
+      }
+
+      // Subtle rarity tag integrated into the top edge of the nameplate
       const pill = this.add.graphics();
-      pill.fillStyle(bColor, 1);
-      pill.fillRoundedRect(-pos.w / 2 + 10, -pos.h / 2 + 6, pos.w - 20, 16, 8);
       const bTxt = this.add
-        .text(0, -pos.h / 2 + 14, badgeKey, {
+        .text(0, pos.h / 2 - 46, badgeKey, {
           fontFamily: FONT,
-          fontSize: '9.5px',
+          fontSize: '9px',
           fontStyle: 'bold',
           color: '#ffffff',
         })
         .setOrigin(0.5);
+      pill.fillStyle(bColor, 1);
+      pill.fillRoundedRect(-48, pos.h / 2 - 53, 96, 14, 7);
 
-      // Item Thumbnail
-      const spr = this.add.image(0, -pos.h / 2 + 48, slot.icon);
-      let w: Phaser.GameObjects.Image | undefined;
-      if (slot.category === 'bird') {
-        spr.setScale(0.85);
-        if (slot.speciesKey) {
-          w = this.add.image(-7, -pos.h / 2 + 52, 'wing_' + slot.speciesKey).setScale(0.85).setOrigin(0.78, 0.5);
-          card.add(w);
-        }
-        if (slot.colorVariant && slot.colorVariant !== 'normal') {
-          if (slot.colorVariant === 'translucent') {
-            spr.setAlpha(0.55);
-            spr.setTint(0x93c5fd);
-            if (w) {
-              w.setAlpha(0.65);
-              w.setTint(0xc7d2fe);
-            }
-          } else if (slot.colorVariant === 'rainbow') {
-            spr.setTint(0xf43f5e);
-            if (w) w.setTint(0x38bdf8);
-          } else if (slot.colorVariant === 'golden') {
-            spr.setTint(0xffd700);
-            if (w) w.setTint(0xf59e0b);
-          } else if (slot.colorVariant === 'sapphire') {
-            spr.setTint(0x38bdf8);
-            if (w) w.setTint(0x2563eb);
-          } else if (slot.colorVariant === 'emerald') {
-            spr.setTint(0x4ade80);
-            if (w) w.setTint(0x16a34a);
-          } else if (slot.colorVariant === 'ruby') {
-            spr.setTint(0xf43f5e);
-            if (w) w.setTint(0xbe123c);
-          } else if (slot.colorVariant === 'amethyst') {
-            spr.setTint(0xc084fc);
-            if (w) w.setTint(0x7e22ce);
-          } else if (slot.colorVariant === 'inverted') {
-            spr.setTint(0x06b6d4);
-            if (w) w.setTint(0xf43f5e);
-          }
-        }
-      } else if (slot.category === 'upgrade') {
-        spr.setScale(0.85);
-      } else {
-        spr.setScale(0.7);
-      }
+      // Item Thumbnail (hidden for 3D birds and custom-drawn seed sack / wall painting)
+      const spr = this.add.image(0, -pos.h / 2 + 54, slot.icon).setVisible(false);
 
       // Check if slot is sold out for today (limited daily stock)
       const isSoldOut = isEmporiumSlotSoldOut(slot.id);
@@ -7255,19 +14117,32 @@ export class AviaryScene extends Phaser.Scene {
 
       if (isSoldOut) {
         card.setAlpha(0.65);
-        spr.setTint(0x777777);
-        if (w) w.setTint(0x555555);
+      }
+
+      if (slot.category === 'bird') {
+        habitatSlots.push({
+          x: Math.round(pos.x - pos.w / 2 + 12),
+          y: Math.round(pos.y - pos.h / 2 + (isHangingCage ? -16 : 16)),
+          w: Math.round(pos.w - 24),
+          h: Math.round(pos.h - 42),
+          kind: habitatKind!,
+          speciesKey: spKey,
+          isBird: true,
+          stage: 2,
+          colorVariant: slot.colorVariant ?? 'normal',
+          soldOut: isSoldOut,
+        });
       }
 
       // Name
       const nameTxt = this.add
-        .text(0, pos.h / 2 - 36, slot.name, {
+        .text(0, pos.h / 2 - 28, slot.name, {
           fontFamily: FONT,
           fontSize: '12px',
           fontStyle: 'bold',
-          color: '#ffffff',
+          color: '#fff6e0',
           align: 'center',
-          wordWrap: { width: pos.w - 10 },
+          wordWrap: { width: pos.w - 30 },
         })
         .setOrigin(0.5);
 
@@ -7275,14 +14150,16 @@ export class AviaryScene extends Phaser.Scene {
       const pbtn = this.add.graphics();
       let pTxt: Phaser.GameObjects.Text;
       let pIcon: Phaser.GameObjects.Image | undefined;
+      const btnY = pos.h / 2 - 7;
+      const btnHalfW = pos.w / 2 - 28;
 
       if (isSoldOut) {
         pbtn.fillStyle(0x450a0a, 0.95);
-        pbtn.fillRoundedRect(-pos.w / 2 + 12, pos.h / 2 - 22, pos.w - 24, 18, 9);
+        pbtn.fillRoundedRect(-btnHalfW, btnY - 9, btnHalfW * 2, 18, 9);
         pbtn.lineStyle(1.5, 0xef4444, 0.9);
-        pbtn.strokeRoundedRect(-pos.w / 2 + 12, pos.h / 2 - 22, pos.w - 24, 18, 9);
+        pbtn.strokeRoundedRect(-btnHalfW, btnY - 9, btnHalfW * 2, 18, 9);
         pTxt = this.add
-          .text(0, pos.h / 2 - 13, 'SOLD OUT', {
+          .text(0, btnY, 'SOLD OUT', {
             fontFamily: FONT,
             fontSize: '11px',
             fontStyle: 'bold',
@@ -7290,14 +14167,13 @@ export class AviaryScene extends Phaser.Scene {
           })
           .setOrigin(0.5);
 
-        // Prominent SOLD OUT stamp banner across alcove center
         const soldBanner = this.add.graphics();
         soldBanner.fillStyle(0xd90429, 0.92);
-        soldBanner.fillRoundedRect(-pos.w / 2 + 10, -10, pos.w - 20, 22, 6);
+        soldBanner.fillRoundedRect(-pos.w / 2 + 16, -12, pos.w - 32, 22, 6);
         soldBanner.lineStyle(1.5, 0xffffff, 0.95);
-        soldBanner.strokeRoundedRect(-pos.w / 2 + 10, -10, pos.w - 20, 22, 6);
+        soldBanner.strokeRoundedRect(-pos.w / 2 + 16, -12, pos.w - 32, 22, 6);
         const soldTxt = this.add
-          .text(0, 1, 'SOLD OUT', {
+          .text(0, -1, 'SOLD OUT', {
             fontFamily: FONT,
             fontSize: '11.5px',
             fontStyle: 'bold',
@@ -7309,13 +14185,13 @@ export class AviaryScene extends Phaser.Scene {
         card.add([soldBanner, soldTxt]);
       } else {
         pbtn.fillStyle(canAfford ? 0xf5a623 : 0x4a3b2b, 1);
-        pbtn.fillRoundedRect(-pos.w / 2 + 12, pos.h / 2 - 22, pos.w - 24, 18, 9);
+        pbtn.fillRoundedRect(-btnHalfW, btnY - 9, btnHalfW * 2, 18, 9);
         pbtn.lineStyle(1.5, canAfford ? 0xfff0b3 : 0x6d5740, 1);
-        pbtn.strokeRoundedRect(-pos.w / 2 + 12, pos.h / 2 - 22, pos.w - 24, 18, 9);
+        pbtn.strokeRoundedRect(-btnHalfW, btnY - 9, btnHalfW * 2, 18, 9);
 
-        pIcon = this.add.image(-pos.w / 2 + 25, pos.h / 2 - 13, 'gem').setScale(0.55);
+        pIcon = this.add.image(-btnHalfW + 15, btnY, 'gem').setScale(0.52);
         pTxt = this.add
-          .text(10, pos.h / 2 - 13, `${slot.cost.toLocaleString()}`, {
+          .text(8, btnY, `${slot.cost.toLocaleString()}`, {
             fontFamily: FONT,
             fontSize: '11px',
             fontStyle: 'bold',
@@ -7330,7 +14206,7 @@ export class AviaryScene extends Phaser.Scene {
 
       // Hover feedback
       card.on('pointerover', () => {
-        card.setScale(1.05);
+        card.setScale(1.04);
         if (isSoldOut) {
           speechText.setText(`[${slot.name}]: Sold out for today! Restocks tomorrow.`);
         } else {
@@ -7387,7 +14263,7 @@ export class AviaryScene extends Phaser.Scene {
           }
           this.saveSandbox();
           this.refreshUi();
-          this.toast(`Elixir applied! Matured ${count} growing bird${count === 1 ? '' : 's'}!`);
+          this.toast(`Golden Birdseed sprinkled! Matured ${count} growing bird${count === 1 ? '' : 's'}!`);
           this.closeModal();
           this.openPetStoreModal();
           return;
@@ -7411,8 +14287,13 @@ export class AviaryScene extends Phaser.Scene {
       this.modalItems.push(card);
     });
 
+    if (habitatSlots.length > 0) {
+      this.shopHabitat3D = new ShopHabitatRenderer(this, habitatSlots, 152.0);
+      this.shopHabitat3D.update(0.016);
+    }
+
     // Close button (top right)
-    const closeBtn = this.add.container(W / 2 + pw / 2 - 28, H / 2 - ph / 2 + 28).setDepth(83);
+    const closeBtn = this.add.container(px0 + pw - 28, py0 + 28).setDepth(153);
     const cbg = this.add.graphics();
     cbg.fillStyle(0xb71c1c, 1);
     cbg.fillCircle(0, 0, 18);
@@ -7488,7 +14369,7 @@ export class AviaryScene extends Phaser.Scene {
       sparrow: ['Pip', 'Chirpy', 'Barnaby', 'Oliver', 'Penny', 'Rusty', 'Twiggy', 'Bramble'],
       canary: ['Sunny', 'Lemon', 'Goldie', 'Buttercup', 'Apollo', 'Blondie', 'Milo'],
       piranha_finch: ['Ruby', 'Biter', 'Jasper', 'Crimson', 'Nibbler', 'Scarlet', 'Spike'],
-      mama: ['Mama Dove', 'Grace', 'Matron Dove', 'Penelope', 'Haven', 'Paloma'],
+      mama: ['Mama Songbird', 'Grace', 'Matron Songbird', 'Penelope', 'Haven', 'Paloma'],
       falcon: ['Hunter', 'Talon', 'Swift', 'Shadow', 'Zephyr', 'Valkyrie', 'Peregrine'],
       owl: ['Hoot', 'Athena', 'Archimedes', 'Moonbeam', 'Barnaby', 'Wisdom'],
       kingfisher: ['Cobalt', 'River', 'Azure', 'Splash', 'Indigo', 'Marina'],
@@ -7713,6 +14594,8 @@ export class AviaryScene extends Phaser.Scene {
 
   closeModal() {
     this.modal = false;
+    this.shopHabitat3D?.destroy();
+    this.shopHabitat3D = undefined;
     this.modalItems.forEach((item) => item.destroy());
     this.modalItems = [];
     if (this.feedMiniMenuOpen) this.closeFeedMiniMenu();
@@ -8528,6 +15411,18 @@ export class AviaryScene extends Phaser.Scene {
         })
         .setOrigin(0.5)
         .setDepth(41);
+    } else if (this.roguelike && this.roguelikeState) {
+      const rlW = 300;
+      pill.fillRoundedRect(346, 14, rlW, 44, 22);
+      this.roguelikeHudText = this.add
+        .text(346 + rlW / 2, 36, `⚔️ FLOOR 1 • 0:40 • 0 Relics`, {
+          fontFamily: FONT,
+          fontSize: '15px',
+          fontStyle: 'bold',
+          color: '#fb7185',
+        })
+        .setOrigin(0.5)
+        .setDepth(41);
     }
 
     this.birdText = this.add.text(W - 105, 36, '', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#ffffff' }).setOrigin(0.5).setDepth(41);
@@ -8549,13 +15444,16 @@ export class AviaryScene extends Phaser.Scene {
       } else if (ws.worldId === 2) {
         initialHint = 'Tip: Buy baby Sparrows to feed your hungry Peregrine Falcons!';
       } else if (ws.worldId === 3) {
-        initialHint = 'Tip: Mama Dove lays eggs that hatch into free baby birds!';
+        initialHint = 'Tip: Mama Songbird lays eggs that hatch into free baby birds!';
       } else if (ws.worldId === 4) {
         initialHint = 'Tip: Rebirth mature King Sparrows into Phoenixes via the Pyre!';
+      } else if (ws.worldId === 5) {
+        initialHint = 'Click to fire at Titanoraptor! Your companions will rally automatically!';
       }
     }
 
-    const hintContainer = this.add.container(W / 2, 74).setDepth(43);
+    const hintY = ws.worldId === 5 ? 148 : 102;
+    const hintContainer = this.add.container(W / 2, hintY).setDepth(43);
     const hintTxt = this.add.text(0, 0, `💡 ${initialHint}`, {
       fontFamily: FONT,
       fontSize: '15px',
@@ -8627,10 +15525,26 @@ export class AviaryScene extends Phaser.Scene {
     for (const s of this.shops) {
       const t = s.texts();
       try {
-        if (s.sub && s.sub.scene && s.sub.active) s.sub.setText(t.sub);
-        if (s.tiny && s.tiny.scene && s.tiny.active) s.tiny.setText(t.tiny);
+        const cardW = s.btn.c.width || 110;
+        if (s.sub && s.sub.scene && s.sub.active) {
+          s.sub.setText(t.sub);
+          s.sub.setScale(1);
+          const maxSubW = cardW - 42;
+          if (s.sub.width > maxSubW) s.sub.setScale(maxSubW / s.sub.width);
+        }
+        if (s.tiny && s.tiny.scene && s.tiny.active) {
+          s.tiny.setText(t.tiny);
+          s.tiny.setScale(1);
+          const maxTinyW = cardW - 10;
+          if (s.tiny.width > maxTinyW) s.tiny.setScale(maxTinyW / s.tiny.width);
+        }
         if (t.icon && s.icon && s.icon.scene && s.icon.active) s.icon.setTexture(t.icon);
-        if (t.title && s.title && s.title.scene && s.title.active) s.title.setText(t.title);
+        if (t.title && s.title && s.title.scene && s.title.active) {
+          s.title.setText(t.title);
+          s.title.setScale(1);
+          const maxTitleW = cardW - 10;
+          if (s.title.width > maxTitleW) s.title.setScale(maxTitleW / s.title.width);
+        }
       } catch (e) {
         console.warn('refreshUi shop error:', e);
       }
@@ -8644,14 +15558,12 @@ export class AviaryScene extends Phaser.Scene {
     }
   }
 
-  toast(msg: string) {
-    const t = this.add.text(W / 2, 540, msg, { fontFamily: FONT, fontSize: '28px', fontStyle: 'bold', color: '#fff', stroke: '#8a2b2b', strokeThickness: 6 }).setOrigin(0.5).setDepth(60);
-    this.tweens.add({ targets: t, y: 480, alpha: 0, duration: 1400, onComplete: () => t.destroy() });
+  toast(_msg: string) {
+    // Text indicators removed: feedback is conveyed via visual effects and audio.
   }
 
-  floatText(x: number, y: number, s: string, color: string, stroke: string) {
-    const t = this.add.text(x, y, s, { fontFamily: FONT, fontSize: '24px', fontStyle: 'bold', color, stroke, strokeThickness: 4 }).setOrigin(0.5).setDepth(60);
-    this.tweens.add({ targets: t, y: y - 40, alpha: 0, duration: 900, onComplete: () => t.destroy() });
+  floatText(_x: number, _y: number, _s: string, _color: string, _stroke: string) {
+    // Text indicators removed: feedback is conveyed via visual effects and audio.
   }
 
   // ---------- game actions ----------
@@ -8664,19 +15576,30 @@ export class AviaryScene extends Phaser.Scene {
       }
       return;
     }
-    if (!this.sandbox && !free) {
+    if (!this.sandbox && !free && !this.roguelikeState?.freeFood) {
       if (this.coins < FOOD_COST) return this.toast('Not enough coins!');
       this.coins -= FOOD_COST;
     }
     const qLevel = forcedQuality ?? this.quality;
     const q = Math.max(0, Math.min(2, qLevel - 1));
     playFoodDropSound(q);
-    const img = this.add.image(x, y, FOOD_TEX[q]).setDepth(8);
+    // Tier 1 chooses from 6 radically diverse artisan bread crumb shapes!
+    let tex = FOOD_TEX[q];
     if (q === 0) {
+      tex = `crumb_${Phaser.Math.Between(0, 5)}`;
+    } else if (q === 2) {
+      // Tier 3 Superfood: Both 50% Leaf Glider Boat & 50% Dandelion Puff Parasol!
+      tex = Math.random() < 0.5 ? 'grub_leaf' : 'grub_dandelion';
+    }
+    const img = this.add.image(x, y, tex).setDepth(8);
+    if (q === 1) {
+      // Tier 2 Maple Samara helicopter seed rotor center
       img.setOrigin(0.225, 0.5);
     }
-    this.foods.push({
+    const newFood: Food = {
       img,
+      texKey: tex,
+      isDandelionGrub: tex === 'grub_dandelion',
       fill: FOOD_FILL[q],
       units: qLevel,
       landed: false,
@@ -8684,10 +15607,13 @@ export class AviaryScene extends Phaser.Scene {
       groundY: 592 + Math.random() * 22,
       eaten: false,
       spinAngle: Math.random() * Math.PI * 2,
-      vy: 30,
+      vy: q === 0 ? 35 : 0,
+      spinRate: (Math.random() < 0.5 ? -1 : 1) * (1.8 + Math.random() * 2.5),
       isPetFood: free,
-    });
+    };
+    this.foods.push(newFood);
     this.refreshUi();
+    return newFood;
   }
 
   dropCinderAcorn(x: number, y: number) {
@@ -8870,6 +15796,47 @@ export class AviaryScene extends Phaser.Scene {
     return best;
   }
 
+  /**
+   * Smart predator target selection: weights distance, vulnerability (tangled/ragdoll),
+   * shields, and predator-specific hunting preferences.
+   */
+  pickPredatorTarget(pr: Predator, maxRange = Infinity): Bird | undefined {
+    let best: Bird | undefined;
+    let bestScore = Infinity;
+    const trees = this.currentLayout?.trees;
+    const prTreeX = trees && trees[pr.snakeTreeIndex] ? trees[pr.snakeTreeIndex].trunkX : pr.spr.x;
+
+    for (const b of this.birds) {
+      if (b.dead || (b as any).hidden) continue;
+      const d = Phaser.Math.Distance.Between(pr.spr.x, pr.spr.y, b.spr.x, b.spr.y);
+      if (d > maxRange) continue;
+
+      let score = d;
+      const anyB = b as any;
+      if (anyB.tangledInSilk) score -= 220;
+      if ((anyB.ragdollT ?? 0) > 0) score -= 140;
+      if ((anyB.shield ?? 0) > 0) score += 130;
+
+      if (pr.kind === 'hawk') {
+        if (b.stage === 0 || b.isFeeder) score -= 200;
+      } else if (pr.kind === 'cat' || pr.kind === 'weasel') {
+        if (b.spr.y > 460) score -= 160;
+      } else if (pr.kind === 'spider') {
+        const spTreeX = trees && trees[pr.spiderTreeIndex] ? trees[pr.spiderTreeIndex].trunkX : pr.spr.x;
+        if (Math.abs(b.spr.x - spTreeX) < 230) score -= 110;
+        if (anyB.perchSpot) score -= 70;
+      } else if (pr.kind === 'snake') {
+        if (Math.abs(b.spr.x - prTreeX) < 260 && b.spr.y < 540) score -= 100;
+      }
+
+      if (score < bestScore) {
+        bestScore = score;
+        best = b;
+      }
+    }
+    return best;
+  }
+
   nearestBabyBird(x: number, y: number): Bird | undefined {
     let best: Bird | undefined;
     let bd = Infinity;
@@ -8949,8 +15916,94 @@ export class AviaryScene extends Phaser.Scene {
             this.burst(target.spr.x, target.spr.y, 0xc8934f, 4);
             return;
           }
-          target.hit(1, x, y);
+          const acornDmg = Math.max(1, Math.round((this.hasSynergy('tactical_recon') ? 1.35 : 1) * this.getPetDamageMult()));
+          target.hit(acornDmg, x, y);
           this.burst(target.spr.x, target.spr.y, 0xc8934f, 5);
+        }
+      },
+    });
+  }
+
+  launchQuillVolley(x: number, y: number, target: Predator) {
+    const baseDx = target.spr.x - x;
+    const baseDy = target.spr.y - y;
+    const dist = Math.max(60, Math.hypot(baseDx, baseDy));
+    const baseAngle = Math.atan2(baseDy, baseDx);
+    const spreads = [-0.14, 0, 0.14];
+
+    this.burst(x, y - 6, 0xfef3c7, 6);
+    this.floatText(x, y - 28, '🪡 QUILL VOLLEY!', '#fef3c7', '#451a03');
+
+    spreads.forEach((spread, idx) => {
+      const ang = baseAngle + spread;
+      const destX = x + Math.cos(ang) * dist;
+      const destY = y + Math.sin(ang) * dist;
+
+      // Crisp banded black-and-ivory quill projectile
+      const q = this.add.graphics({ x, y }).setDepth(16);
+      q.lineStyle(4, 0x18181b, 1);
+      q.lineBetween(-14, 0, -4, 0);
+      q.lineStyle(3.5, 0xfef3c7, 1);
+      q.lineBetween(-4, 0, 6, 0);
+      q.lineStyle(2.5, 0x18181b, 1);
+      q.lineBetween(6, 0, 12, 0);
+      q.lineStyle(2, 0xfef3c7, 1);
+      q.lineBetween(12, 0, 18, 0);
+      q.rotation = ang;
+
+      this.tweens.add({
+        targets: q,
+        x: destX,
+        y: destY,
+        duration: 320 + idx * 35,
+        ease: 'Quad.easeOut',
+        onComplete: () => {
+          q.destroy();
+          if (!target.dying && !target.gone) {
+            if (target.kind === 'vulture' && target.vultureState === 'dormant') {
+              this.burst(destX, destY, 0xfef3c7, 3);
+              return;
+            }
+            if (Phaser.Math.Distance.Between(destX, destY, target.spr.x, target.spr.y) < 75) {
+              target.hit(2, x, y);
+              this.burst(target.spr.x, target.spr.y, 0xfef3c7, 5);
+            }
+          }
+        },
+      });
+    });
+  }
+
+  launchShieldBubble(x: number, y: number, target: Bird) {
+    this.burst(x, y - 6, 0x38bdf8, 8);
+    const b = this.add.graphics({ x, y }).setDepth(16);
+    b.fillStyle(0x38bdf8, 0.35);
+    b.fillCircle(0, 0, 14);
+    b.lineStyle(2.5, 0xbae6fd, 0.9);
+    b.strokeCircle(0, 0, 14);
+    b.fillStyle(0xffffff, 0.75);
+    b.fillCircle(-4, -5, 3.5);
+
+    this.tweens.add({
+      targets: b,
+      x: target.spr.x,
+      y: target.spr.y,
+      scaleX: 1.35,
+      scaleY: 1.35,
+      duration: 620,
+      ease: 'Sine.easeInOut',
+      onUpdate: () => {
+        if (!target.dead && target.spr) {
+          b.x = Phaser.Math.Linear(b.x, target.spr.x, 0.12);
+          b.y = Phaser.Math.Linear(b.y, target.spr.y, 0.12);
+        }
+      },
+      onComplete: () => {
+        b.destroy();
+        if (!target.dead) {
+          (target as any).shield = 1;
+          this.burst(target.spr.x, target.spr.y, 0xbae6fd, 10);
+          this.floatText(target.spr.x, target.spr.y - 28, '🫧 BUBBLE SHIELD!', '#38bdf8', '#0c4a6e');
         }
       },
     });
@@ -8958,6 +16011,49 @@ export class AviaryScene extends Phaser.Scene {
 
   killBird(b: Bird, cause: 'eaten' | 'starved') {
     if (b.dead) return;
+    const anyB = b as any;
+    if (cause === 'eaten') {
+      if ((anyB.shieldInvulnUntil ?? 0) > this.time.now) return;
+      if (anyB.fireflyShield) {
+        anyB.fireflyShield = false;
+        if (anyB.fireflyRing) {
+          anyB.fireflyRing.destroy();
+          anyB.fireflyRing = undefined;
+        }
+        anyB.shieldInvulnUntil = this.time.now + 1400;
+        this.burst(b.spr.x, b.spr.y, 0xfde047, 16);
+        this.floatText(b.spr.x, b.spr.y - 28, '✨ LIGHT SHIELD!', '#fde047', '#78350f');
+        for (const pr of this.predators) {
+          if (!pr.dying && Math.hypot(pr.spr.x - b.spr.x, pr.spr.y - b.spr.y) < 130) {
+            pr.hit(3, b.spr.x, b.spr.y);
+          }
+        }
+        return;
+      }
+      if ((anyB.guardProtectedUntil ?? 0) > this.time.now) {
+        anyB.guardProtectedUntil = 0;
+        anyB.shieldInvulnUntil = this.time.now + 1200;
+        b.spr.y = Math.max(90, b.spr.y - 36);
+        this.burst(b.spr.x, b.spr.y, 0xfbbf24, 14);
+        this.floatText(b.spr.x, b.spr.y - 28, '🐕 GUARDED!', '#fbbf24', '#78350f');
+        for (const pr of this.predators) {
+          if (!pr.dying && Math.hypot(pr.spr.x - b.spr.x, pr.spr.y - b.spr.y) < 120) {
+            pr.stun = Math.max(pr.stun ?? 0, 1.8);
+            pr.spr.y = Math.max(100, pr.spr.y - 65);
+          }
+        }
+        return;
+      }
+      if ((anyB.shield ?? 0) > 0) {
+        anyB.shield = 0;
+        anyB.shieldInvulnUntil = this.time.now + 1400;
+        b.spr.y = Math.max(90, b.spr.y - 34);
+        this.burst(b.spr.x, b.spr.y, 0x38bdf8, 16);
+        this.floatText(b.spr.x, b.spr.y - 28, '🫧 BUBBLE SAVED!', '#38bdf8', '#0c4a6e');
+        this.toast('🫧 River’s Bubble Shield popped and saved your bird!');
+        return;
+      }
+    }
     const ws = getWorldAndStage(this.level);
     if (ws.worldId === 5) {
       // In World 5 boss arena, songbird deaths do NOT cause game over
@@ -8972,51 +16068,19 @@ export class AviaryScene extends Phaser.Scene {
     b.shadow?.destroy();
     b.leaveSpot();
     this.birds = this.birds.filter((o) => o !== b);
+    playBirdDeathSound(cause);
     if (cause === 'eaten') {
       this.burst(b.spr.x, b.spr.y, 0xffffff, 14);
       b.spr.destroy();
       this.toast('A bird was eaten!');
     } else {
+      this.dyingBirds.push(b);
       this.toast('A bird starved!');
-      const groundY = 594 + Math.random() * 8;
-      const fallDist = Math.max(20, groundY - b.spr.y);
-      // Realistic freefall gravity acceleration (t = sqrt(2d/g), g ≈ 1600 px/s²)
-      const fallDuration = Phaser.Math.Clamp(Math.sqrt((2 * fallDist) / 1600) * 1000, 220, 850);
-      const tumbleAngle = b.spr.rotation + (b.dir >= 0 ? 1 : -1) * Math.PI * 0.95;
-
-      this.tweens.add({
-        targets: b.spr,
-        x: b.spr.x + b.dir * 18,
-        y: groundY,
-        rotation: tumbleAngle,
-        duration: fallDuration,
-        ease: 'Quad.easeIn',
-        onComplete: () => {
-          // Thud impact with the ground: dust puff & feather motes
-          this.burst(b.spr.x, groundY, 0xa89f91, 8);
-          this.burst(b.spr.x, groundY, 0xdcd6cd, 6);
-          this.cameras.main.shake(90, 0.0025);
-
-          // Small limp bounce upon ground impact
-          this.tweens.add({
-            targets: b.spr,
-            y: groundY - 7,
-            duration: 80,
-            yoyo: true,
-            ease: 'Quad.easeOut',
-            onComplete: () => {
-              // Lies on the ground briefly, then fades away into dust
-              this.tweens.add({
-                targets: b.spr,
-                alpha: 0,
-                delay: 1100,
-                duration: 600,
-                onComplete: () => b.spr.destroy(),
-              });
-            },
-          });
-        },
-      });
+      // Physics-driven ragdoll tumble to the ground
+      b.tumbleVx = (b.dir >= 0 ? 1 : -1) * (35 + Math.random() * 45) + (Math.random() - 0.5) * 40;
+      b.tumbleVy = -45 - Math.random() * 55;
+      b.tumbleRot = (b.dir >= 0 ? 1 : -1) * (5.5 + Math.random() * 4.5);
+      b.groundTimer = 0;
     }
     this.refreshUi();
     if (b.isRoyal && !this.ended && this.challengeId === 'royal_hatchling') {
@@ -9028,8 +16092,8 @@ export class AviaryScene extends Phaser.Scene {
     if (this.sandbox) this.saveSandbox();
   }
 
-  hitCompanionPet(p: Pet) {
-    if (this.ended) return;
+  hitCompanionPet(p: Pet, dmg = 35) {
+    if (this.ended || p.fainted) return;
     const px = p.img?.x ?? (p.flyer?.spr.x ?? 500);
     const py = p.img?.y ?? (p.flyer?.spr.y ?? 600);
 
@@ -9044,7 +16108,26 @@ export class AviaryScene extends Phaser.Scene {
       return;
     }
 
-    // 2. Pet is knocked out!
+    // 2. Apply HP damage!
+    p.hp = Math.max(0, p.hp - dmg);
+    p.syncHpBar();
+    this.cameras.main.shake(150, 0.005);
+    this.burst(px, py, 0xef4444, 12);
+    this.floatText(px, py - 24, `-${dmg} HP`, '#fca5a5', '#7f1d1d');
+
+    if (p.hp > 0) {
+      p.img?.setTint(0xfca5a5);
+      p.flyer?.body?.setTint(0xfca5a5);
+      this.time.delayedCall(140, () => {
+        if (!p.fainted) {
+          p.img?.clearTint();
+          p.flyer?.body?.clearTint();
+        }
+      });
+      return;
+    }
+
+    // 3. Pet HP reached 0 -> knocked out!
     p.fainted = true;
     p.stunTimer = 999999;
     this.cameras.main.shake(200, 0.008);
@@ -9059,21 +16142,34 @@ export class AviaryScene extends Phaser.Scene {
       p.flyer.body.setTint(0x94a3b8);
       p.flyer.spr.y = 590;
     }
+    p.syncHpBar();
 
-    // Check if ALL 16 companions are down!
+    // Check if ALL companions are down!
     this.checkWorld5Loss();
+  }
+
+  healCompanionPet(p: Pet, amount = 30) {
+    if (p.fainted || p.hp >= p.maxHp) return;
+    p.hp = Math.min(p.maxHp, p.hp + amount);
+    p.syncHpBar();
+    const px = p.img?.x ?? (p.flyer?.spr.x ?? 500);
+    const py = p.img?.y ?? (p.flyer?.spr.y ?? 600);
+    this.burst(px, py - 15, 0x4ade80, 12);
+    this.floatText(px, py - 30, `+${amount} ❤️`, '#4ade80', '#064e3b');
   }
 
   reviveCompanionPet(p: Pet) {
     if (!p.fainted && p.stunTimer <= 0) return;
     p.fainted = false;
     p.stunTimer = 0;
+    p.hp = Math.round(p.maxHp * 0.65);
     p.img.clearTint();
     p.img.rotation = 0;
     if (p.flyer) {
       p.flyer.body.clearTint();
       p.flyer.spr.y = p.wy;
     }
+    p.syncHpBar();
     const px = p.img?.x ?? (p.flyer?.spr.x ?? 500);
     const py = p.img?.y ?? (p.flyer?.spr.y ?? 600);
     this.burst(px, py - 15, 0x4ade80, 24);
@@ -9103,6 +16199,9 @@ export class AviaryScene extends Phaser.Scene {
   }
 
   dropCoin(x: number, y: number, value: number, texOverride?: string) {
+    if (this.roguelikeState) {
+      value = Math.max(1, Math.round(value * this.roguelikeState.coinMult));
+    }
     playEggDropSound();
     const tex = texOverride ?? this.coinKey(value);
     const img = this.add.image(x, y, tex).setDepth(12);
@@ -9112,7 +16211,7 @@ export class AviaryScene extends Phaser.Scene {
       value,
       landed: false,
       groundY: 596 + Math.random() * 20,
-      life: 5.5,
+      life: texOverride === 'drop_beetle' ? 24.0 : 5.5,
       collected: false,
       isGem: false,
       isBeetle: texOverride === 'drop_beetle',
@@ -9186,19 +16285,26 @@ export class AviaryScene extends Phaser.Scene {
         unlockAchievement('coin_hoarder', this);
       }
       if (c.isPearl) {
-        this.burst(c.img.x, c.img.y, 0x38bdf8, 10);
-        this.burst(c.img.x, c.img.y, 0xf472b6, 8);
+        const isAmber = c.value >= 200;
+        this.burst(c.img.x, c.img.y, isAmber ? 0xf59e0b : 0x38bdf8, 10);
+        this.burst(c.img.x, c.img.y, isAmber ? 0xfde047 : 0xf472b6, 8);
         this.burst(c.img.x, c.img.y, 0xffffff, 8);
-        this.floatText(x, y - 10, '🦪 +500c Forest Pearl!', '#38bdf8', '#0f172a');
+        this.floatText(
+          x,
+          y - 10,
+          isAmber ? `🔶 +${c.value}c Sun Amber!` : `🦪 +${c.value}c River Pearl!`,
+          isAmber ? '#f59e0b' : '#38bdf8',
+          isAmber ? '#78350f' : '#0f172a',
+        );
       } else if (c.isNectar) {
         this.burst(c.img.x, c.img.y, 0xf59e0b, 10);
         this.burst(c.img.x, c.img.y, 0xfbbf24, 8);
         this.burst(c.img.x, c.img.y, 0xffffff, 6);
         this.floatText(x, y - 10, '🍯 +200c Amber Nectar!', '#f59e0b', '#78350f');
       } else if (c.isBeetle) {
-        this.burst(c.img.x, c.img.y, 0xf59e0b, 8);
-        this.burst(c.img.x, c.img.y, 0x84cc16, 6);
-        this.floatText(x, y - 10, '🪲 +150c Golden Beetle!', '#f59e0b', '#78350f');
+        this.burst(c.img.x, c.img.y, 0xf472b6, 8);
+        this.burst(c.img.x, c.img.y, 0xfde047, 6);
+        this.floatText(x, y - 10, '🦋 +150c Orchid Moth!', '#f472b6', '#831843');
       } else {
         this.burst(c.img.x, c.img.y, 0xfde047, 6);
         this.burst(c.img.x, c.img.y, 0xffffff, 4);
@@ -9357,7 +16463,17 @@ export class AviaryScene extends Phaser.Scene {
     if (this.waveWarning || enemies.length === 0 || this.ended) return;
     this.waveWarning = true;
     this.warningTimer = 4.5;
-    this.pendingEnemies = enemies;
+    this.pendingEnemies = enemies.map((e) => ({
+      ...e,
+      spawnX: (e as any).spawnX ?? Phaser.Math.Between(180, W - 180),
+      spawnY:
+        (e as any).spawnY ??
+        (e.kind === 'cat' || e.kind === 'raccoon' || e.kind === 'weasel'
+          ? 560
+          : e.kind === 'spider' || e.kind === 'snake'
+            ? 240
+            : 120),
+    }));
     this.lastSirenBeepSec = -1;
 
     // Dismiss any active tutorial hint so it never collides with predator alerts
@@ -9455,20 +16571,102 @@ export class AviaryScene extends Phaser.Scene {
     }
   }
 
-  spawnPredator(kind: PredatorKind, hp: number): Predator {
+  spawnPredator(kind: PredatorKind, hp: number, spawnX?: number, spawnY?: number): Predator {
     playPredatorSpawnSound(kind);
     const p = new Predator(this, kind, hp);
+    if (spawnX !== undefined) p.spr.x = spawnX;
+    if (spawnY !== undefined && kind !== 'spider' && kind !== 'snake') p.spr.y = spawnY;
     this.predators.push(p);
     return p;
   }
 
+  sandboxSummonBird(speciesKey: string, stage: number, variant: BirdColorVariant) {
+    const bx = Phaser.Math.Between(220, W - 340);
+    const by = Phaser.Math.Between(140, 340);
+    const isRoyal = stage >= 3;
+    const clampedStage = Math.min(2, Math.max(0, stage));
+    const b = new Bird(this, bx, by, clampedStage, false, isRoyal, speciesKey, false, variant);
+    if (isRoyal) {
+      b.stage = 3;
+      b.isRoyal = true;
+      b.updateTextures();
+    }
+    this.birds.push(b);
+    this.refreshUi();
+    this.burst(bx, by, 0x38bdf8, 8);
+  }
+
+  sandboxClearBirds() {
+    for (const b of this.birds) {
+      b.leaveSpot();
+      b.dead = true;
+      b.spr.destroy();
+    }
+    this.birds = [];
+    this.dyingBirds = [];
+    this.refreshUi();
+  }
+
+  sandboxSummonPet(petKey: string) {
+    if (petKey === 'sugar_glider') {
+      const sg = new SugarGlider(this, Phaser.Math.Between(150, W - 150), 120);
+      this.gliders.push(sg);
+      this.burst(sg.spr.x, sg.spr.y, 0x10b981, 8);
+      return;
+    }
+    if (petKey === 'cinder_gecko') {
+      const cg = new CinderGecko(this, Phaser.Math.Between(150, W - 150), 220);
+      this.geckos.push(cg);
+      this.burst(cg.spr.x, cg.spr.y, 0xf97316, 8);
+      return;
+    }
+    const pet = new Pet(this, petKey);
+    this.pets.push(pet);
+    const px = pet.img?.x ?? pet.flyer?.spr.x ?? 300;
+    const py = pet.img?.y ?? pet.flyer?.spr.y ?? 300;
+    this.burst(px, py, 0x10b981, 8);
+  }
+
+  sandboxClearPets() {
+    for (const p of this.pets) {
+      p.img?.destroy();
+      p.flyer?.spr.destroy();
+    }
+    this.pets = [];
+    for (const g of this.gliders) g.destroy();
+    this.gliders = [];
+    for (const g of this.geckos) g.destroy();
+    this.geckos = [];
+  }
+
+  sandboxClearPredators() {
+    for (const p of this.predators) {
+      p.gone = true;
+      p.bar?.destroy();
+      p.spr?.destroy();
+    }
+    this.predators = [];
+    this.dismissWaveWarning();
+  }
+
   onPredatorDown(p: Predator) {
     playPredatorDefeatedSound();
+    if (this.roguelikeState) {
+      this.roguelikeState.predatorsSlain += 1;
+      if (this.roguelikeState.bountyBonus > 0) {
+        this.dropCoin(p.spr.x, p.spr.y - 10, this.roguelikeState.bountyBonus);
+      }
+    }
     let reward = 40;
     let label = 'The predator was chased away!';
     if (p.kind === 'wyvern') {
-      reward = 150;
-      label = '🔥 The Volcanic Wyvern was defeated!';
+      if (p.isTinyHornet) {
+        reward = 15;
+        label = '🐝 Swatted a worker hornet!';
+      } else {
+        reward = 150;
+        label = '🐝 The Queen Hornet was defeated!';
+      }
     } else if (p.kind === 'cat') {
       reward = 40;
       label = 'The alley cat was scared away!';
@@ -9486,10 +16684,13 @@ export class AviaryScene extends Phaser.Scene {
       label = 'The sly weasel was repelled!';
     } else if (p.kind === 'glutton') {
       reward = 80;
-      label = '💥 Gorgon the Glutton burst from overeating!';
+      label = '🐻 Black Bear fell into a food-coma!';
     } else if (p.kind === 'bombardier') {
       reward = 80;
-      label = '💥 The Bombardier Raptor was shot down!';
+      label = '🪲 The Bombardier Beetle was defeated!';
+    } else if (p.kind === 'drone') {
+      reward = 75;
+      label = '🤖 The Missile Drone was shot down!';
     } else if (p.kind === 'vulture') {
       reward = 100;
       label = '👨‍🍳 The Gourmet Vulture dropped his platter and fled!';
@@ -9516,12 +16717,13 @@ export class AviaryScene extends Phaser.Scene {
       label = 'The hawk was chased away!';
     }
 
-    this.dropCoin(p.spr.x, Math.min(p.spr.y, 560), reward, p.kind === 'wyvern' ? 'drop_solar_ember' : undefined);
-    this.burst(p.spr.x, p.spr.y, 0xffd23f, p.kind === 'wyvern' ? 24 : 12);
+    const isQueenHornet = p.kind === 'wyvern' && !p.isTinyHornet;
+    this.dropCoin(p.spr.x, Math.min(p.spr.y, 560), reward, isQueenHornet ? 'drop_solar_ember' : undefined);
+    this.burst(p.spr.x, p.spr.y, 0xffd23f, isQueenHornet ? 24 : 10);
     if (p.kind === 'vulture') {
       this.floatText(p.spr.x, p.spr.y - 45, 'BON APPÉTIT! +100', '#f59e0b', '#78350f');
     }
-    if (p.kind === 'wyvern') {
+    if (isQueenHornet) {
       this.cameras.main.shake(300, 0.008);
     }
     this.toast(label);
@@ -9551,7 +16753,7 @@ export class AviaryScene extends Phaser.Scene {
     this.burst(p.spr.x, p.spr.y, 0xffd700, 28);
     this.burst(p.spr.x, p.spr.y, 0x84cc16, 24);
     this.floatText(p.spr.x, p.spr.y - 45, '💥 GORGON BURST! 💥', '#ffdd57', '#d90429');
-    this.toast('Gorgon overate and exploded into magnificent treasure!');
+    this.toast('The Black Bear overate and dropped a stash of treasure!');
 
     this.dropCoin(p.spr.x - 24, p.spr.y, 30);
     this.dropCoin(p.spr.x + 24, p.spr.y, 30);
@@ -9562,6 +16764,24 @@ export class AviaryScene extends Phaser.Scene {
       this.dropCoin(p.spr.x, p.spr.y, 60);
     }
     this.onPredatorDown(p);
+  }
+
+  spawnPoisonCloud(x: number, y: number, vx = 0) {
+    const gfx = this.add.graphics().setDepth(18);
+    const puffs = Array.from({ length: 14 }, (_, i) => {
+      const ang = (i / 14) * Math.PI * 2 + Math.random() * 0.5;
+      const dist = Math.random() * 48;
+      return {
+        ox: Math.cos(ang) * dist,
+        oy: Math.sin(ang) * dist * 0.68,
+        sr: 28 + Math.random() * 34,
+        phase: Math.random() * Math.PI * 2,
+        color: i % 3 === 0 ? 0x65a30d : i % 3 === 1 ? 0x84cc16 : 0xa3e635,
+      };
+    });
+    this.poisonClouds.push({ x, y, vx, r: 120, ttl: 5.8, maxTtl: 5.8, puffs, gfx });
+    this.burst(x, y, 0x84cc16, 12);
+    this.burst(x, y, 0xf59e0b, 6);
   }
 
   launchMissile(x: number, y: number, target: Bird) {
@@ -9630,6 +16850,7 @@ export class AviaryScene extends Phaser.Scene {
   }
 
   private win() {
+    if (this.sandbox || this.testSandbox) return;
     this.ended = true;
     playStageClearFanfare();
     if (this.timeTrial) {
@@ -9718,10 +16939,214 @@ export class AviaryScene extends Phaser.Scene {
     });
   }
 
+  private getRoguelikeWaveEnemies(floor: number, extra = 0): WaveEnemy[] {
+    const scaleHp = (base: number) => Math.round(base * (1 + (floor - 1) * 0.14));
+    const list: WaveEnemy[] = [];
+    if (floor % 5 === 0) {
+      const bossKind = floor % 10 === 0 ? 'wyvern' : 'bat';
+      list.push({
+        kind: bossKind,
+        hp: scaleHp(bossKind === 'wyvern' ? 110 : 95),
+        label: floor % 10 === 0 ? `👑 Floor ${floor} Apex Wyvern` : `👑 Floor ${floor} Vampire King`,
+      });
+      list.push({ kind: 'crow', hp: scaleHp(22), label: `Floor ${floor} Crow` });
+    } else {
+      const pool: PredatorKind[] = floor <= 2 ? ['bat', 'crow'] : floor <= 4 ? ['bat', 'crow', 'hawk', 'cat'] : ['hawk', 'cat', 'snake', 'spider', 'weasel'];
+      const count = Math.min(4, 1 + Math.floor(floor / 2));
+      for (let i = 0; i < count; i++) {
+        const kind = pool[Math.floor(Math.random() * pool.length)];
+        const baseHp = kind === 'spider' ? 42 : kind === 'hawk' ? 28 : kind === 'snake' ? 26 : 18;
+        list.push({ kind, hp: scaleHp(baseHp), label: `Floor ${floor} ${kind}` });
+      }
+    }
+    for (let i = 0; i < extra; i++) {
+      list.push({ kind: 'bat', hp: scaleHp(20), label: '💎 Greed Stalker' });
+    }
+    return list;
+  }
+
+  private openRoguelikeDraft() {
+    if (!this.roguelikeState || this.roguelikeState.draftOpen || this.ended) return;
+    const rs = this.roguelikeState;
+    rs.draftOpen = true;
+    this.modal = true;
+    playStageClearFanfare();
+
+    // Auto-collect any remaining coins on the field
+    for (const c of this.coinList) {
+      if (!c.collected && c.img?.active) this.collectCoin(c);
+    }
+
+    const choices = pickRelicChoices(rs, 3);
+    const items: Phaser.GameObjects.GameObject[] = [];
+    const dim = this.add.rectangle(W / 2, H / 2, W, H, 0x090d16, 0.78).setDepth(140).setInteractive();
+    items.push(dim);
+
+    const title = this.add
+      .text(W / 2, 110, `⚔️ FLOOR ${rs.floor} CLEARED! CHOOSE A RELIC`, {
+        fontFamily: FONT,
+        fontSize: '30px',
+        fontStyle: 'bold',
+        color: '#fde047',
+        stroke: '#451a03',
+        strokeThickness: 5,
+      })
+      .setOrigin(0.5)
+      .setDepth(142);
+    const sub = this.add
+      .text(W / 2, 148, `Draft 1 blessing for Floor ${rs.floor + 1} • ${rs.relics.length} Relics Active`, {
+        fontFamily: FONT,
+        fontSize: '16px',
+        color: '#cbd5e1',
+      })
+      .setOrigin(0.5)
+      .setDepth(142);
+    items.push(title, sub);
+
+    const rarityColors: Record<string, { border: number; badge: string }> = {
+      Common: { border: 0x38bdf8, badge: '#38bdf8' },
+      Rare: { border: 0xa855f7, badge: '#c084fc' },
+      Mythic: { border: 0xf59e0b, badge: '#fbbf24' },
+      Cursed: { border: 0xef4444, badge: '#f87171' },
+    };
+
+    const cardW = 280;
+    const cardH = 330;
+    const gap = 36;
+    const startX = W / 2 - (cardW + gap);
+
+    const pickRelic = (relic: RelicDef) => {
+      playButtonClickSound();
+      rs.relics.push(relic.id);
+      relic.apply(rs, {
+        addCoins: (amt) => {
+          this.coins += amt;
+        },
+        spawnBirds: (count, stage = 1) => {
+          for (let i = 0; i < count; i++) {
+            this.birds.push(new Bird(this, Phaser.Math.Between(180, W - 180), Phaser.Math.Between(170, 320), stage));
+          }
+        },
+        recruitRandomPet: () => {
+          const available = PETS.map((p) => p.key).filter((k) => !this.petKeys.includes(k));
+          if (available.length === 0) return null;
+          const pick = available[Math.floor(Math.random() * available.length)];
+          this.petKeys.push(pick);
+          this.pets.push(new Pet(this, pick));
+          return pick;
+        },
+        buffAllPetsHp: (bonusMaxHp) => {
+          for (const p of this.pets) {
+            p.maxHp += bonusMaxHp;
+            p.hp = p.maxHp;
+            p.fainted = false;
+            p.stunTimer = 0;
+            p.img?.clearTint();
+            p.syncHpBar();
+          }
+        },
+        healAllFlock: () => {
+          for (const b of this.birds) {
+            if (!b.dead) b.fullness = 100;
+          }
+          for (const p of this.pets) {
+            p.hp = p.maxHp;
+            p.fainted = false;
+            p.stunTimer = 0;
+            p.img?.clearTint();
+            p.syncHpBar();
+          }
+        },
+      });
+
+      items.forEach((o) => o.destroy());
+      rs.draftOpen = false;
+      this.modal = false;
+      rs.floor += 1;
+      saveBestRoguelikeFloor(rs.floor);
+      rs.floorTimer = rs.floor % 5 === 0 ? 50 : 40;
+      this.waveTimer = 7.5;
+      this.toast(`${relic.icon} ${relic.name} acquired! Entering Floor ${rs.floor}!`);
+      this.refreshUi();
+    };
+
+    choices.forEach((relic, idx) => {
+      const cx = startX + idx * (cardW + gap);
+      const cy = 365;
+      const rc = rarityColors[relic.rarity] ?? rarityColors.Common;
+      const card = this.add.container(cx, cy).setDepth(143);
+      const bg = this.add.graphics();
+      bg.fillStyle(0x1e293b, 0.96);
+      bg.fillRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 20);
+      bg.lineStyle(3, rc.border, 1);
+      bg.strokeRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 20);
+
+      const rarTxt = this.add
+        .text(0, -cardH / 2 + 26, relic.rarity.toUpperCase(), {
+          fontFamily: FONT,
+          fontSize: '13px',
+          fontStyle: 'bold',
+          color: rc.badge,
+        })
+        .setOrigin(0.5);
+      const iconTxt = this.add.text(0, -60, relic.icon, { fontSize: '56px' }).setOrigin(0.5);
+      const nameTxt = this.add
+        .text(0, 12, relic.name, {
+          fontFamily: FONT,
+          fontSize: '22px',
+          fontStyle: 'bold',
+          color: '#ffffff',
+          align: 'center',
+        })
+        .setOrigin(0.5);
+      const descTxt = this.add
+        .text(0, 72, relic.desc, {
+          fontFamily: FONT,
+          fontSize: '15px',
+          color: '#cbd5e1',
+          align: 'center',
+          wordWrap: { width: cardW - 36 },
+        })
+        .setOrigin(0.5);
+      const chooseTxt = this.add
+        .text(0, cardH / 2 - 28, 'CLICK TO DRAFT', {
+          fontFamily: FONT,
+          fontSize: '14px',
+          fontStyle: 'bold',
+          color: '#fde047',
+        })
+        .setOrigin(0.5);
+
+      card.add([bg, rarTxt, iconTxt, nameTxt, descTxt, chooseTxt]);
+      card.setSize(cardW, cardH).setInteractive({ useHandCursor: true });
+      card.on('pointerover', () => this.tweens.add({ targets: card, scale: 1.05, duration: 100 }));
+      card.on('pointerout', () => this.tweens.add({ targets: card, scale: 1.0, duration: 100 }));
+      card.on('pointerdown', () => pickRelic(relic));
+      items.push(card);
+    });
+  }
+
   private lose(customLines?: string[]) {
+    if (this.sandbox || this.testSandbox) return;
     this.ended = true;
     AviaryScene.suspendedGame = undefined;
     patchSave({ suspendedSession: undefined });
+    if (this.roguelike && this.roguelikeState) {
+      const rs = this.roguelikeState;
+      const best = saveBestRoguelikeFloor(rs.floor);
+      this.time.delayedCall(600, () => {
+        this.overlay(
+          `💀 Roguelike Run Over (Floor ${rs.floor})`,
+          [
+            `Best Floor: ${best}  •  Predators Slain: ${rs.predatorsSlain}`,
+            `Relics Collected: ${rs.relics.length}  •  Coins: ${this.coins}`,
+          ],
+          '#fb7185'
+        );
+        this.bigButton('🎲 NEW RUN', 460, () => this.scene.restart({ roguelike: true }));
+      });
+      return;
+    }
     this.time.delayedCall(800, () => {
       this.overlay('Game Over', customLines ?? ['All of your birds are gone.', 'Keep them fed and chase off predators!'], '#ff8a80');
       this.bigButton('TRY AGAIN', 460, () => {
@@ -10315,167 +17740,38 @@ export class AviaryScene extends Phaser.Scene {
 
   openStagePetSelectionModal(onConfirm: (pets: string[]) => void, onCancel?: () => void) {
     this.modal = true;
-    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.82).setDepth(80).setInteractive();
-    this.modalItems.push(shade);
-
-    const pw = 840;
-    const ph = 540;
-    const panel = this.add.graphics().setDepth(81);
-    panel.fillStyle(0x27170c, 0.98);
-    panel.fillRoundedRect(W / 2 - pw / 2, H / 2 - ph / 2, pw, ph, 24);
-    panel.lineStyle(4, 0x8d5c34, 1);
-    panel.strokeRoundedRect(W / 2 - pw / 2, H / 2 - ph / 2, pw, ph, 24);
-    this.modalItems.push(panel);
-
-    const title = this.add
-      .text(W / 2, H / 2 - ph / 2 + 36, 'CHOOSE YOUR COMPANIONS', {
-        fontFamily: FONT,
-        fontSize: '28px',
-        fontStyle: 'bold',
-        color: '#ffd54f',
-        stroke: '#221105',
-        strokeThickness: 4,
-      })
-      .setOrigin(0.5)
-      .setDepth(82);
-    this.modalItems.push(title);
-
     const sv = loadSave();
     const unlocked = getUnlockedPets(sv.level);
-    const slots = 3;
     const chosen = new Set<string>();
     for (const k of this.petKeys) {
-      if (unlocked.some((p) => p.key === k) && chosen.size < slots) {
+      if (unlocked.some((p) => p.key === k) && chosen.size < 3) {
         chosen.add(k);
       }
     }
     if (chosen.size === 0) {
-      for (let i = 0; i < Math.min(unlocked.length, slots); i++) {
+      for (let i = 0; i < Math.min(unlocked.length, 3); i++) {
         chosen.add(unlocked[i].key);
       }
     }
 
-    const sub = this.add
-      .text(
-        W / 2,
-        H / 2 - ph / 2 + 68,
-        `Select up to ${slots} companion helpers to assist in this stage (${chosen.size}/${slots} chosen):`,
-        {
-          fontFamily: FONT,
-          fontSize: '15px',
-          color: '#f3e8d9',
-        }
-      )
-      .setOrigin(0.5)
-      .setDepth(82);
-    this.modalItems.push(sub);
-
-    const refreshCallbacks: (() => void)[] = [];
-    const count = unlocked.length;
-    const perRow = count <= 4 ? count : Math.min(8, Math.ceil(count / 2));
-    const cw = count <= 4 ? 170 : 92;
-    const ch = count <= 4 ? 120 : 94;
-    const startX = W / 2 - ((perRow - 1) * (cw + 10)) / 2;
-    const startY = count <= 4 ? H / 2 - 20 : H / 2 - 80;
-
-    for (let i = 0; i < count; i++) {
-      const def = unlocked[i];
-      const row = Math.floor(i / perRow);
-      const col = i % perRow;
-      const cx = startX + col * (cw + 10);
-      const cy = startY + row * (ch + 10);
-
-      const c = this.add.container(cx, cy).setDepth(82);
-      const bg = this.add.graphics();
-      const icon = this.add.image(0, count <= 4 ? -22 : -18, 'pet_' + def.key).setScale(count <= 4 ? 0.75 : 0.52);
-      const name = this.add
-        .text(0, count <= 4 ? 20 : 16, def.name, {
-          fontFamily: FONT,
-          fontSize: count <= 4 ? '14px' : '12px',
-          fontStyle: 'bold',
-          color: '#4a2c12',
-        })
-        .setOrigin(0.5);
-      const role = this.add
-        .text(0, count <= 4 ? 38 : 31, def.role, {
-          fontFamily: FONT,
-          fontSize: count <= 4 ? '11px' : '9px',
-          color: '#78350f',
-        })
-        .setOrigin(0.5);
-
-      c.add([bg, icon, name, role]);
-
-      const draw = () => {
-        const on = chosen.has(def.key);
-        bg.clear();
-        bg.fillStyle(on ? 0xffd86b : 0xf4e2bd, 1);
-        bg.fillRoundedRect(-cw / 2, -ch / 2, cw, ch, 10);
-        bg.lineStyle(on ? 3 : 1.5, on ? 0xff9a1f : 0xa87a4a, 1);
-        bg.strokeRoundedRect(-cw / 2, -ch / 2, cw, ch, 10);
-        c.setAlpha(on || chosen.size < slots ? 1 : 0.6);
-      };
-      draw();
-      refreshCallbacks.push(draw);
-
-      c.setSize(cw, ch).setInteractive({ useHandCursor: true });
-      c.on('pointerdown', () => {
-        if (chosen.has(def.key)) {
-          chosen.delete(def.key);
-        } else if (chosen.size < slots) {
-          chosen.add(def.key);
-        } else {
-          this.toast(`Maximum ${slots} companions allowed!`);
-          return;
-        }
-        sub.setText(`Select up to ${slots} companion helpers to assist in this stage (${chosen.size}/${slots} chosen):`);
-        startBtnText.setText(`🔄  START LEVEL (${chosen.size}/${slots})`);
-        refreshCallbacks.forEach((cb) => cb());
-      });
-
-      this.modalItems.push(c);
-    }
-
-    // Start / Restart Button
-    const startBtn = this.add.container(W / 2, H / 2 + ph / 2 - 50).setDepth(83);
-    const sbg = this.add.graphics();
-    sbg.fillStyle(0x2a6b25, 1);
-    sbg.fillRoundedRect(-140, -24, 280, 48, 16);
-    sbg.fillStyle(0x58c552, 1);
-    sbg.fillRoundedRect(-140, -28, 280, 48, 16);
-    const startBtnText = this.add
-      .text(0, -4, `🔄  START LEVEL (${chosen.size}/${slots})`, {
-        fontFamily: FONT,
-        fontSize: '20px',
-        fontStyle: 'bold',
-        color: '#ffffff',
-        stroke: '#2a6b25',
-        strokeThickness: 4,
-      })
-      .setOrigin(0.5);
-    startBtn.add([sbg, startBtnText]);
-    startBtn.setSize(280, 48).setInteractive({ useHandCursor: true });
-    startBtn.on('pointerdown', () => {
-      this.closeModal();
-      onConfirm([...chosen]);
+    const { showcase3D, items } = renderStagePetSelectUI(this, {
+      mode: 'restart',
+      level: this.level,
+      maxUnlockedLevel: sv.level,
+      chosen,
+      depthBase: 150,
+      onConfirm: (pets) => {
+        this.closeModal();
+        onConfirm(pets);
+      },
+      onCancel: () => {
+        this.closeModal();
+        onCancel?.();
+      },
+      toast: (msg) => this.toast(msg),
     });
-    this.modalItems.push(startBtn);
-
-    // Cancel / Close button
-    const closeBtn = this.add.container(W / 2 + pw / 2 - 32, H / 2 - ph / 2 + 32).setDepth(83);
-    const clbg = this.add.graphics();
-    clbg.fillStyle(0xb71c1c, 1);
-    clbg.fillCircle(0, 0, 18);
-    const clx = this.add
-      .text(0, 0, '✕', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#ffffff' })
-      .setOrigin(0.5);
-    closeBtn.add([clbg, clx]);
-    closeBtn.setSize(36, 36).setInteractive({ useHandCursor: true });
-    closeBtn.on('pointerdown', () => {
-      this.closeModal();
-      if (onCancel) onCancel();
-    });
-    this.modalItems.push(closeBtn);
+    this.modalItems.push(...items);
+    this.shopHabitat3D = showcase3D;
   }
 
   private endTimeTrial() {
@@ -10538,6 +17834,66 @@ export class AviaryScene extends Phaser.Scene {
   }
 
   // ---------- main loop ----------
+  private buildWeaponCursorTextures() {
+    for (let tier = 0; tier <= 4; tier++) {
+      const key = `weapon_cursor_${tier}`;
+      if (this.textures.exists(key)) continue;
+      const g = this.make.graphics({ x: 0, y: 0 }, false);
+      if (tier === 0) {
+        // Wooden Stick
+        g.lineStyle(6, 0x78350f, 1);
+        g.lineBetween(10, 38, 38, 10);
+        g.lineStyle(2, 0xb45309, 1);
+        g.lineBetween(12, 36, 36, 12);
+        g.fillStyle(0x22c55e, 1);
+        g.fillEllipse(34, 14, 10, 5);
+      } else if (tier === 1) {
+        // Slingshot
+        g.lineStyle(5, 0x78350f, 1);
+        g.lineBetween(24, 42, 24, 24);
+        g.lineBetween(24, 24, 14, 10);
+        g.lineBetween(24, 24, 34, 10);
+        g.lineStyle(2, 0xfbbf24, 1);
+        g.lineBetween(14, 10, 24, 18);
+        g.lineBetween(34, 10, 24, 18);
+      } else if (tier === 2) {
+        // Hunting Bow
+        g.lineStyle(4, 0x92400e, 1);
+        g.beginPath();
+        g.arc(18, 24, 16, -1.1, 1.1, false);
+        g.strokePath();
+        g.lineStyle(1.5, 0xe2e8f0, 1);
+        g.lineBetween(25, 10, 25, 38);
+        g.lineStyle(2.5, 0xd97706, 1);
+        g.lineBetween(12, 24, 42, 24);
+        g.fillStyle(0x94a3b8, 1);
+        g.fillTriangle(44, 24, 37, 20, 37, 28);
+      } else if (tier === 3) {
+        // Rifle Blaster
+        g.fillStyle(0x334155, 1);
+        g.fillRoundedRect(8, 20, 32, 8, 3);
+        g.fillStyle(0x94a3b8, 1);
+        g.fillRect(16, 15, 14, 4);
+        g.fillStyle(0x78350f, 1);
+        g.fillRoundedRect(8, 25, 12, 10, 2);
+        g.fillStyle(0xf59e0b, 1);
+        g.fillCircle(41, 24, 4);
+      } else {
+        // Laser Blaster
+        g.fillStyle(0x1e293b, 1);
+        g.fillRoundedRect(8, 19, 30, 10, 4);
+        g.fillStyle(0x06b6d4, 1);
+        g.fillRoundedRect(14, 15, 16, 4, 2);
+        g.fillStyle(0x67e8f9, 1);
+        g.fillCircle(40, 24, 5);
+        g.lineStyle(2, 0x22d3ee, 0.7);
+        g.strokeCircle(40, 24, 8);
+      }
+      g.generateTexture(key, 48, 48);
+      g.destroy();
+    }
+  }
+
   update(time: number, delta: number) {
     const dt = Math.min(delta / 1000, 0.05);
 
@@ -10574,7 +17930,93 @@ export class AviaryScene extends Phaser.Scene {
     if (this.sunbeams) {
       this.sunbeams.alpha = 0.85 + 0.15 * Math.sin(time * 0.0015);
     }
-    if (this.ended || this.modal || this.gamePaused) return;
+
+    // Weapon cursor & cat weapon-steal display
+    if (this.weaponCursorImg) {
+      const ptr = this.input.activePointer;
+      const isTouch = (ptr as any)?.pointerType === 'touch';
+      const clingingCat = this.predators.find((pr) => !pr.dying && pr.kind === 'cat' && pr.catState === 'cursor_cling');
+      const inWeaponCombat =
+        !this.ended &&
+        !this.modal &&
+        !this.gamePaused &&
+        !this.potionMode &&
+        (this.predators.some((pr) => !pr.dying && pr.kind !== 'glutton') || !!this.shadowRocBoss || ws.worldId === 5);
+
+      const tierKey = `weapon_cursor_${Math.min(4, Math.max(0, this.weapon))}`;
+      if (this.weaponCursorImg.texture.key !== tierKey) {
+        this.weaponCursorImg.setTexture(tierKey);
+      }
+
+      if (clingingCat && !this.ended && !this.modal && !this.gamePaused) {
+        this.weaponCursorImg.setVisible(true);
+        this.weaponCursorImg.setPosition(clingingCat.spr.x + clingingCat.dir * 8, clingingCat.spr.y - 18);
+        this.weaponCursorImg.setRotation(Math.sin(time * 0.02) * 0.22);
+        this.input.setDefaultCursor(!isTouch && ptr.y < BAR_Y ? 'none' : 'default');
+      } else if (inWeaponCombat && !isTouch && ptr.y < BAR_Y) {
+        this.weaponCursorImg.setVisible(true);
+        this.weaponCursorImg.setPosition(ptr.x, ptr.y);
+        this.weaponCursorImg.setRotation(0);
+        this.input.setDefaultCursor('none');
+      } else {
+        this.weaponCursorImg.setVisible(false);
+        this.input.setDefaultCursor('default');
+      }
+    }
+
+    if (this.ended || this.modal || this.gamePaused) {
+      this.stage3D?.update(dt);
+      this.shopHabitat3D?.update(dt);
+      return;
+    }
+
+    // Chrono Slow-Mo handling
+    if (this.chronoSlowMoActive) {
+      this.chronoSlowMoTimer -= dt;
+      if (this.chronoVignette) {
+        this.chronoVignette.alpha = 0.65 + 0.35 * Math.sin(time * 0.008);
+      }
+
+      // Draw subtle glowing ward around Mossy if snail companion is active
+      const snail = this.pets.find((p) => p.key === 'snail');
+      if (snail) {
+        if (!this.chronoWardGfx) {
+          this.chronoWardGfx = this.add.graphics().setDepth(4);
+        }
+        this.chronoWardGfx.clear();
+        const wardPulse = 0.28 + 0.16 * Math.sin(time * 0.007);
+        this.chronoWardGfx.lineStyle(2, 0x06b6d4, wardPulse);
+        this.chronoWardGfx.strokeCircle(snail.img.x, snail.img.y - 10, 220);
+        this.chronoWardGfx.lineStyle(1, 0x38bdf8, wardPulse * 0.5);
+        this.chronoWardGfx.strokeCircle(snail.img.x, snail.img.y - 10, 216);
+      }
+
+      if (this.chronoSlowMoTimer <= 0) {
+        this.endChronoSlowMo();
+      }
+    } else if (this.chronoWardGfx) {
+      this.chronoWardGfx.clear();
+    }
+
+    // Chrono Slime Trails update
+    for (const slime of this.chronoSlimeTrails) {
+      slime.life -= dt;
+      slime.gfx.alpha = Math.max(0, slime.life / slime.maxLife);
+      for (const pred of this.predators) {
+        if (!pred.dying && pred.spr.y > 450 && Math.abs(pred.spr.x - slime.x) < 28) {
+          pred.stun = Math.max(pred.stun, 0.35);
+        }
+      }
+    }
+    this.chronoSlimeTrails = this.chronoSlimeTrails.filter((s) => {
+      if (s.life <= 0) {
+        s.gfx.destroy();
+        return false;
+      }
+      return true;
+    });
+
+    const worldDt = dt * this.timeDilationFactor;
 
     // Challenge Goal Status Update
     if (this.challengeGoalText) {
@@ -10641,6 +18083,61 @@ export class AviaryScene extends Phaser.Scene {
       }
     }
 
+    if (this.roguelike && this.roguelikeState && !this.ended && !this.modal && !this.roguelikeState.draftOpen) {
+      const rs = this.roguelikeState;
+      rs.floorTimer = Math.max(0, rs.floorTimer - dt);
+      const mins = Math.floor(rs.floorTimer / 60);
+      const secs = Math.floor(rs.floorTimer % 60);
+      const isBossFloor = rs.floor % 5 === 0;
+      this.roguelikeHudText?.setText(
+        `${isBossFloor ? '👑 BOSS' : '⚔️'} FLOOR ${rs.floor} • ${mins}:${secs < 10 ? '0' : ''}${secs} • ${rs.relics.length} Relics`
+      );
+      this.roguelikeHudText?.setColor(isBossFloor ? '#fde047' : rs.floorTimer <= 8 ? '#4ade80' : '#fb7185');
+
+      // Relic: Chorus of Life (periodic flock hunger & pet HP heal)
+      if (rs.relics.includes('chorus_of_life')) {
+        rs.chorusTimer -= dt;
+        if (rs.chorusTimer <= 0) {
+          rs.chorusTimer = 9;
+          for (const b of this.birds) {
+            if (!b.dead) b.fullness = Math.min(100, b.fullness + 18);
+          }
+          for (const p of this.pets) {
+            if (!p.fainted && p.hp < p.maxHp) this.healCompanionPet(p, 18);
+          }
+          this.toast('🎵 Chorus of Life restored your flock!');
+        }
+      }
+
+      // Relic: Wildfire Quill (periodic auto-bolt at active predators)
+      if (rs.relics.includes('wildfire_quill') && this.predators.length > 0) {
+        rs.wildfireTimer -= dt;
+        if (rs.wildfireTimer <= 0) {
+          rs.wildfireTimer = 4.5;
+          const target = this.predators.find((pr) => !pr.dying);
+          if (target) {
+            target.hit(12, target.spr.x, target.spr.y);
+            this.burst(target.spr.x, target.spr.y, 0xf97316, 10);
+            this.floatText(target.spr.x, target.spr.y - 24, '🔥 -12', '#fb923c', '#7c2d12');
+          }
+        }
+      }
+
+      // Relic: Magnet Aura (auto-collect coins & gems)
+      if (rs.magnetAura) {
+        for (const c of this.coinList) {
+          if (!c.collected && c.img?.active) {
+            this.collectCoin(c);
+          }
+        }
+      }
+
+      if (rs.floorTimer <= 0 && this.predators.length === 0) {
+        this.openRoguelikeDraft();
+        return;
+      }
+    }
+
     // Disco Mode lights sweep & ball rotation
     if (this.discoMode) {
       this.discoBall?.setRotation(Math.sin(time * 0.003) * 0.25);
@@ -10682,6 +18179,31 @@ export class AviaryScene extends Phaser.Scene {
           this.warningCountdownText.setText(`INVASION IN ${secLeft}s...`);
         }
         playSirenSound();
+        if (this.hasCompanion('owl')) {
+          // Hoot's Night Sentry radar crosshair + warning rings at exact incoming predator spawn spots!
+          for (const e of this.pendingEnemies as any[]) {
+            const rx = e.spawnX ?? W / 2;
+            const ry = e.spawnY ?? 140;
+            const radar = this.add.circle(rx, ry, 22, 0x000000, 0).setStrokeStyle(3.5, 0x38bdf8, 0.95).setDepth(28);
+            const cross = this.add.text(rx, ry, '⌖', { fontFamily: FONT, fontSize: '26px', color: '#fbbf24' }).setOrigin(0.5).setDepth(28);
+            this.tweens.add({
+              targets: radar,
+              scale: 4.2,
+              alpha: 0,
+              duration: 750,
+              ease: 'Cubic.easeOut',
+              onComplete: () => radar.destroy(),
+            });
+            this.tweens.add({
+              targets: cross,
+              scale: 1.35,
+              alpha: 0,
+              duration: 750,
+              ease: 'Quad.easeOut',
+              onComplete: () => cross.destroy(),
+            });
+          }
+        }
         if (this.warningContainer?.scene) {
           this.tweens.add({
             targets: this.warningContainer,
@@ -10700,15 +18222,15 @@ export class AviaryScene extends Phaser.Scene {
 
       if (this.warningTimer <= 0) {
         this.dismissWaveWarning();
-        for (const e of this.pendingEnemies) {
-          this.spawnPredator(e.kind, e.hp);
+        for (const e of this.pendingEnemies as any[]) {
+          this.spawnPredator(e.kind, e.hp, e.spawnX, e.spawnY);
         }
         this.cameras.main.shake(250, 0.007);
         this.toast(`⚠️ ${this.pendingEnemies.map((e) => e.label).join(' & ')} arrived! Click to fight!`);
         this.pendingEnemies = [];
         this.hadPredators = true;
       }
-    } else if (!this.sandbox && !this.ended && this.predators.length === 0) {
+    } else if (!this.sandbox && (!this.testSandbox || this.testAutoWaves) && !this.ended && this.predators.length === 0) {
       if (this.hadPredators) {
         // Just cleared previous wave!
         this.hadPredators = false;
@@ -10862,6 +18384,13 @@ export class AviaryScene extends Phaser.Scene {
                 { kind: 'bat', hp: 20, label: 'Vampire Thrall Bat' },
               ];
             }
+          } else if (this.roguelike && this.roguelikeState) {
+            if (this.roguelikeState.floorTimer > 5) {
+              enemies = this.getRoguelikeWaveEnemies(this.roguelikeState.floor, this.roguelikeState.extraPredatorsNextFloor);
+              this.roguelikeState.extraPredatorsNextFloor = 0;
+            } else {
+              enemies = [];
+            }
           } else if (ws.worldId === 5) {
             // In World 5 Final Boss, Malakor directly orchestrates all phantom summons and void orbs!
             enemies = [];
@@ -10878,21 +18407,71 @@ export class AviaryScene extends Phaser.Scene {
       }
     }
 
-    for (const b of [...this.birds]) b.update(dt, time);
-    for (const p of this.pets) p.update(dt, time);
-    for (const g of this.gliders) g.update(dt, time);
-    for (const g of this.geckos) g.update(dt, time);
+    for (const b of [...this.birds]) {
+      const inWeb = !b.dead && this.webs.some((w) => w.active && Phaser.Math.Distance.Between(b.spr.x, b.spr.y, w.x, w.y) < 48);
+      if (inWeb && Math.random() < 0.08) this.burst(b.spr.x, b.spr.y, 0xffffff, 1);
+      b.update(inWeb ? worldDt * 0.35 : worldDt, time);
+    }
+    for (const db of [...this.dyingBirds]) {
+      if (!db.spr?.scene) {
+        this.dyingBirds = this.dyingBirds.filter((o) => o !== db);
+        continue;
+      }
+      const groundY = 594 + (db.phase % 1) * 8;
+      if (db.groundTimer <= 0) {
+        // Freefall ragdoll physics with gravity, air drag, and spin
+        db.tumbleVy += 1150 * worldDt;
+        db.tumbleVx *= Math.max(0, 1 - 0.8 * worldDt);
+        db.spr.x = Phaser.Math.Clamp(db.spr.x + db.tumbleVx * worldDt, 40, W - 40);
+        db.spr.y += db.tumbleVy * worldDt;
+        db.spr.rotation += db.tumbleRot * worldDt;
+
+        if (db.spr.y >= groundY) {
+          db.spr.y = groundY;
+          if (Math.abs(db.tumbleVy) > 130) {
+            // Limp ragdoll bounce on ground impact
+            db.tumbleVy = -db.tumbleVy * 0.28;
+            db.tumbleVx *= 0.55;
+            db.tumbleRot *= -0.45;
+            this.burst(db.spr.x, groundY, 0xa89f91, 6);
+            this.burst(db.spr.x, groundY, 0xdcd6cd, 4);
+            this.cameras.main.shake(70, 0.002);
+          } else {
+            // Settled limp on the ground
+            db.tumbleVy = 0;
+            db.tumbleVx = 0;
+            db.tumbleRot = 0;
+            db.groundTimer = 0.001;
+          }
+        }
+      } else {
+        db.groundTimer += worldDt;
+        if (db.groundTimer > 1.1) {
+          db.spr.alpha = Math.max(0, 1 - (db.groundTimer - 1.1) / 0.6);
+          if (db.spr.alpha <= 0.01) {
+            this.dyingBirds = this.dyingBirds.filter((o) => o !== db);
+            db.spr.destroy();
+          }
+        }
+      }
+    }
+    if (((this as any).dawnChorusTimer ?? 0) > 0) {
+      (this as any).dawnChorusTimer = Math.max(0, (this as any).dawnChorusTimer - worldDt);
+    }
+    for (const p of this.pets) p.update(p.key === 'snail' ? dt : worldDt, time);
+    for (const g of this.gliders) g.update(worldDt, time);
+    for (const g of this.geckos) g.update(worldDt, time);
     if (this.shadowRocBoss) {
-      this.shadowRocBoss.update(dt, time);
+      this.shadowRocBoss.update(worldDt, time);
     }
     for (const vo of this.voidOrbs) {
-      vo.update(dt);
+      vo.update(worldDt);
     }
     this.voidOrbs = this.voidOrbs.filter((vo) => !vo.destroyed);
     for (const p of this.predators) {
-      p.update(dt, time);
+      p.update(worldDt, time);
       if (!p.dying && p.stun <= 0) {
-        this.checkNestRaid(p, dt);
+        this.checkNestRaid(p, worldDt);
       }
     }
     this.predators = this.predators.filter((p) => {
@@ -10904,6 +18483,8 @@ export class AviaryScene extends Phaser.Scene {
       return true;
     });
 
+    // Physics bumps removed; 3D depth-layering in Stage3D prevents mesh clipping without bumping entities.
+
     // Guided homing missiles from Bombardier Raptor (Destructor mechanic!)
     for (const m of this.missiles) {
       if (m.destroyed) continue;
@@ -10911,8 +18492,8 @@ export class AviaryScene extends Phaser.Scene {
       const ty = m.target.dead ? 300 : m.target.spr.y;
       const angle = Phaser.Math.Angle.Between(m.img.x, m.img.y, tx, ty);
       m.img.rotation = angle;
-      m.img.x += Math.cos(angle) * m.speed * dt;
-      m.img.y += Math.sin(angle) * m.speed * dt;
+      m.img.x += Math.cos(angle) * m.speed * worldDt;
+      m.img.y += Math.sin(angle) * m.speed * worldDt;
 
       if (Math.random() < 0.28) {
         this.burst(m.img.x, m.img.y, 0x64748b, 1);
@@ -10934,30 +18515,142 @@ export class AviaryScene extends Phaser.Scene {
     }
     this.missiles = this.missiles.filter((m) => !m.destroyed);
 
-    const foodFallSpeed = this.hasCompanion('snail') ? 52 : 85;
+    // Toxic billowing poison fog sprayed by Bombardier Beetles
+    for (const c of this.poisonClouds) {
+      c.ttl -= worldDt;
+      const age = c.maxTtl - c.ttl;
+      const expand = 0.55 + Math.min(0.65, age * 0.35);
+      c.x += c.vx * worldDt;
+      c.vx *= Math.pow(0.25, worldDt);
+      c.y += 14 * worldDt;
+      const alpha = Math.max(0, Math.min(1, c.ttl / 1.4)) * Math.min(1, age * 3.0);
+      c.gfx.clear();
+      for (const pf of c.puffs) {
+        const driftX = Math.sin(age * 1.4 + pf.phase) * 9;
+        const driftY = Math.cos(age * 1.1 + pf.phase) * 6;
+        const px = c.x + pf.ox * expand + driftX;
+        const py = c.y + pf.oy * expand + driftY;
+        const pr = pf.sr * expand;
+        // Soft layered fog puffs (outer wisp + inner mist, no hard circle border)
+        c.gfx.fillStyle(pf.color, 0.09 * alpha);
+        c.gfx.fillCircle(px, py, pr * 1.28);
+        c.gfx.fillStyle(pf.color, 0.13 * alpha);
+        c.gfx.fillCircle(px, py, pr * 0.78);
+      }
+      if (Math.random() < 0.25) {
+        this.burst(c.x + Phaser.Math.Between(-55, 55), c.y + Phaser.Math.Between(-35, 35), 0x84cc16, 1);
+      }
+      if (c.ttl > 0) {
+        const hitR = c.r * expand;
+        for (const b of this.birds) {
+          if (b.dead || (b as any).hidden) continue;
+          if (Phaser.Math.Distance.Between(b.spr.x, b.spr.y, c.x, c.y) <= hitR) {
+            if (b.poisonTimer <= 0) {
+              b.poisonTimer = 4.5;
+              this.floatText(b.spr.x, b.spr.y - 24, '☠️ POISONED!', '#a3e635', '#1a2e05');
+            } else {
+              // Moderate extra melt while lingering inside the fog
+              b.poisonTimer = Math.max(0.01, b.poisonTimer - worldDt * 0.5);
+            }
+          }
+        }
+      } else {
+        c.gfx.destroy();
+      }
+    }
+    this.poisonClouds = this.poisonClouds.filter((c) => c.ttl > 0);
+
+    // Sticky spider silk projectiles shot by giant spiders!
+    for (const sp of this.silkProjectiles) {
+      if (!sp.img.active) continue;
+      sp.life -= worldDt;
+      sp.img.x += sp.vx * worldDt;
+      sp.img.y += sp.vy * worldDt;
+      sp.img.rotation += 12 * worldDt;
+
+      if (Math.random() < 0.28) {
+        this.burst(sp.img.x, sp.img.y, 0xffffff, 1);
+      }
+
+      // Check collision with any vulnerable bird
+      let hitBird: Bird | undefined;
+      for (const b of this.birds) {
+        if (b.dead || b.hidden || b.state === 'tangled') continue;
+        if (Phaser.Math.Distance.Between(sp.img.x, sp.img.y, b.spr.x, b.spr.y) < 32 * b.scale) {
+          hitBird = b;
+          break;
+        }
+      }
+
+      if (hitBird) {
+        hitBird.tangleInSilk();
+        sp.life = 0;
+        sp.img.destroy();
+      } else if (sp.life <= 0 || sp.img.y >= 610 || sp.img.x < 40 || sp.img.x > W - 40) {
+        // Impact ground or boundaries: spawns a sticky web!
+        this.spawnSpiderWeb(Phaser.Math.Clamp(sp.img.x, 80, W - 80), Math.min(600, Math.max(140, sp.img.y)));
+        sp.life = 0;
+        sp.img.destroy();
+      }
+    }
+    this.silkProjectiles = this.silkProjectiles.filter((sp) => sp.life > 0 && sp.img.active);
+
+    const hummerSlow = this.hasCompanion('hummingbird') ? 0.85 : 1.0;
+    const airSynergySlow = this.hasSynergy('canopy_air_force') ? 0.85 : 1.0;
+    const foodFallSpeed = (this.hasCompanion('snail') ? 48 : 78) * hummerSlow * airSynergySlow;
     for (const f of this.foods) {
+      const overSlime = this.isAboveChronoSlime(f.img.x, f.img.y, 40);
+      const inWeb = this.webs.some((w) => w.active && Phaser.Math.Distance.Between(f.img.x, f.img.y, w.x, w.y) < 42);
+      const slimeFallMult = overSlime ? 0.32 : inWeb ? 0.25 : 1.0;
+      const effectiveWorldDt = worldDt * slimeFallMult;
+
       if (!f.landed) {
+        const anyF = f as any;
+        if ((anyF.updraftT ?? 0) > 0) {
+          anyF.updraftT -= worldDt;
+          f.img.y = Math.max(95, f.img.y - 230 * worldDt);
+          f.img.x += Math.sin(this.time.now * 0.02 + f.img.y * 0.05) * 28 * worldDt;
+          f.vy = 0;
+          continue;
+        }
+        if (overSlime && Math.random() < 0.16) {
+          this.burst(f.img.x + (Math.random() - 0.5) * 16, f.img.y + 6, 0x38bdf8, 1);
+        }
         if (f.units === 1) {
-          // Horizontal helicopter rotor autorotation (Maple samara spin)
-          f.spinAngle = (f.spinAngle ?? 0) + 24 * dt;
-          f.img.scaleX = Math.cos(f.spinAngle);
-          f.img.rotation = -0.15 + 0.12 * Math.sin(f.spinAngle);
-          f.img.y += foodFallSpeed * dt;
-          f.img.x += Math.sin(f.spinAngle) * 14 * dt; // Gentle spiral aerodynamic drift
+          // Tier 1: Breadcrumbs fall directly to the ground under gravity!
+          const gravity = this.hasCompanion('snail') ? 160 : 380;
+          const terminalVel = (this.hasCompanion('snail') ? 130 : 280) * slimeFallMult;
+          f.vy = Math.min((f.vy ?? 35) + gravity * effectiveWorldDt, terminalVel);
+          f.img.y += f.vy * effectiveWorldDt;
+          f.img.rotation += (f.spinRate ?? 2.0) * effectiveWorldDt;
           if (f.img.y >= f.groundY) {
             f.img.y = f.groundY;
             f.landed = true;
-            f.life = 2.0; // Disappear 2 seconds after landing on the ground
+            f.vy = 0;
+            f.life = 5.5; // Birds have 5.5 seconds to dive and ground-forage
+            f.img.rotation = (Math.random() - 0.5) * 0.4;
+          }
+        } else if (f.units === 2) {
+          // Tier 2: Horizontal helicopter rotor autorotation (Maple samara seed spin)
+          f.spinAngle = (f.spinAngle ?? 0) + 24 * effectiveWorldDt;
+          f.img.scaleX = Math.cos(f.spinAngle);
+          f.img.rotation = -0.15 + 0.12 * Math.sin(f.spinAngle);
+          f.img.y += foodFallSpeed * effectiveWorldDt;
+          f.img.x += Math.sin(f.spinAngle) * 14 * effectiveWorldDt; // Gentle spiral aerodynamic drift
+          if (f.img.y >= f.groundY) {
+            f.img.y = f.groundY;
+            f.landed = true;
+            f.life = 5.5; // Birds have 5.5 seconds to dive and ground-forage
             f.img.scaleX = 1;
             f.img.rotation = 0.2;
           }
         } else if (f.isCinderAcorn) {
           // Heavy volcanic cinder acorn falls with gravity
           const gravity = this.hasCompanion('snail') ? 140 : 300;
-          const terminalVel = this.hasCompanion('snail') ? 100 : 230;
-          f.vy = Math.min((f.vy ?? 30) + gravity * dt, terminalVel);
-          f.img.y += f.vy * dt;
-          f.img.rotation += 2.2 * dt;
+          const terminalVel = (this.hasCompanion('snail') ? 100 : 230) * slimeFallMult;
+          f.vy = Math.min((f.vy ?? 30) + gravity * effectiveWorldDt, terminalVel);
+          f.img.y += f.vy * effectiveWorldDt;
+          f.img.rotation += 2.2 * effectiveWorldDt;
 
           if (Math.random() < 0.22) {
             this.burst(f.img.x, f.img.y, 0xff5722, 1);
@@ -10966,26 +18659,27 @@ export class AviaryScene extends Phaser.Scene {
             f.img.y = f.groundY;
             f.landed = true;
             f.vy = 0;
-            f.life = 2.0;
+            f.life = 5.5;
             f.img.rotation = 0;
           }
         } else {
-          // Parachuted Corn & Sweet Berries: Drift down slowly, gently swaying on leaf parachutes!
-          const chuteSpeed = this.hasCompanion('snail') ? 38 : 58;
-          f.sway = (f.sway ?? Math.random() * 6.28) + 3.2 * dt;
-          f.img.y += chuteSpeed * dt;
-          f.img.x += Math.sin(f.sway) * 16 * dt; // gentle aerodynamic swaying
-          f.img.rotation = Math.sin(f.sway) * 0.14; // soft parachute rocking
+          // Tier 3: Plump Golden Grubs drift down slowly on Leaf Gliders & Dandelion Puff Parasols!
+          const chuteSpeed = this.hasCompanion('snail') ? 34 : 52;
+          f.sway = (f.sway ?? Math.random() * 6.28) + 2.8 * effectiveWorldDt;
+          f.img.y += chuteSpeed * effectiveWorldDt;
+          f.img.x += Math.sin(f.sway) * 16 * effectiveWorldDt; // gentle aerodynamic swaying
+          f.img.rotation = Math.sin(f.sway) * 0.16; // soft parasol rocking
 
           if (f.img.y >= f.groundY) {
             f.img.y = f.groundY;
             f.landed = true;
-            f.life = 2.0; // Disappear 2 seconds after landing on the ground
+            f.life = 5.5; // Birds have 5.5 seconds to dive and ground-forage
             f.img.rotation = 0;
           }
         }
       } else {
-        f.life -= dt;
+        // When resting over slime, food decomposes at half speed!
+        f.life -= overSlime ? worldDt * 0.45 : worldDt;
         if (f.life < 0.75) f.img.setAlpha(Math.floor(f.life * 8) % 2 ? 0.25 : 1); // snappy blink before vanishing
       }
     }
@@ -10999,55 +18693,84 @@ export class AviaryScene extends Phaser.Scene {
       return true;
     });
 
-    // Guided homing missiles from Bombardier Raptor (Destructor mechanic!)
-    for (const m of this.missiles) {
-      if (m.destroyed) continue;
-      const tx = m.target.dead ? W / 2 : m.target.spr.x;
-      const ty = m.target.dead ? 300 : m.target.spr.y;
-      const angle = Phaser.Math.Angle.Between(m.img.x, m.img.y, tx, ty);
-      m.img.rotation = angle;
-      m.img.x += Math.cos(angle) * m.speed * dt;
-      m.img.y += Math.sin(angle) * m.speed * dt;
-
-      if (Math.random() < 0.28) {
-        this.burst(m.img.x, m.img.y, 0x64748b, 1);
-      }
-
-      if (Phaser.Math.Distance.Between(m.img.x, m.img.y, tx, ty) < 28) {
-        m.destroyed = true;
-        m.img.destroy();
-        this.burst(tx, ty, 0xef4444, 25);
-        this.burst(tx, ty, 0xff5722, 20);
-        this.cameras.main.shake(300, 0.01);
-        this.floatText(tx, ty - 35, '💥 DIRECT HIT! ONE-HIT KILL!', '#ef4444', '#450a0a');
-        if (!m.target.dead) {
-          // Missiles kill in one hit!
-          this.killBird(m.target, 'eaten');
-          this.toast('A lethal guided missile obliterated your bird in one hit!');
-        }
-      }
-    }
-    this.missiles = this.missiles.filter((m) => !m.destroyed);
-
     // coins sink slowly, fade on the ground, and are collected on hover
     const p = this.input.activePointer;
     const pointerActive = p.y < BAR_Y && (!p.wasTouch || p.isDown);
     const coinFallSpeed = this.hasCompanion('snail') ? 78 : 130;
     for (const c of this.coinList) {
       if (c.collected) continue;
-      if (!c.landed) {
-        c.img.y += coinFallSpeed * dt;
+      const overSlime = this.isAboveChronoSlime(c.img.x, c.img.y, 40);
+      const slimeFallMult = overSlime ? 0.32 : 1.0;
+      const effectiveWorldDt = worldDt * slimeFallMult;
+
+      if (c.isBeetle) {
+        // Flying Orchid Moth: flutters buoyantly around tree canopies so player can click it or Chameleon can tongue-snatch it!
+        c.phase = (c.phase ?? 0) + 3.1 * effectiveWorldDt;
+        let vx = Math.cos(c.phase * 0.65) * 62;
+        let vy = Math.sin(c.phase * 1.45) * 34;
+        // Gently bias moths toward tree canopies instead of drifting in empty mid-sky
+        const trees = this.currentLayout?.trees;
+        if (trees && trees.length > 0) {
+          let nearestTree = trees[0];
+          let minDx = Math.abs(c.img.x - nearestTree.trunkX);
+          for (const tr of trees) {
+            const dx = Math.abs(c.img.x - tr.trunkX);
+            if (dx < minDx) {
+              minDx = dx;
+              nearestTree = tr;
+            }
+          }
+          if (minDx > 155) {
+            vx += Math.sign(nearestTree.trunkX - c.img.x) * 32;
+          }
+        }
+        if (c.img.y < 145) vy += 48;
+        else if (c.img.y > 410) vy -= 54;
+        c.img.x = Phaser.Math.Clamp(c.img.x + vx * effectiveWorldDt, 90, W - 90);
+        c.img.y = Phaser.Math.Clamp(c.img.y + vy * effectiveWorldDt, 110, 460);
+        c.img.rotation = Math.sin(c.phase * 1.2) * 0.22;
+        c.life -= effectiveWorldDt;
+        if (c.life < 3.0) {
+          c.img.setAlpha(Math.floor(c.life * 8) % 2 ? 0.25 : 1);
+        }
+        if (c.life <= 0) {
+          this.burst(c.img.x, c.img.y, 0xf9a8d4, 5);
+          c.collected = true;
+          c.img.destroy();
+          continue;
+        }
+      } else if (!c.landed) {
+        if (overSlime && Math.random() < 0.16) {
+          this.burst(c.img.x + (Math.random() - 0.5) * 14, c.img.y + 6, 0x38bdf8, 1);
+        }
+        c.img.y += coinFallSpeed * effectiveWorldDt;
         // Soft lateral feather fluttering wobble
-        c.phase = (c.phase ?? 0) + 4.2 * dt;
-        c.img.x += Math.sin(c.phase) * 44 * dt;
+        c.phase = (c.phase ?? 0) + 4.2 * effectiveWorldDt;
+        c.img.x += Math.sin(c.phase) * 44 * effectiveWorldDt;
         c.img.rotation = Math.sin(c.phase * 0.85) * 0.32;
+
+        // In Chrono Slow-Mo, temporal wake gently pulls coins toward Mossy or the pointer!
+        if (this.chronoSlowMoActive) {
+          const snail = this.pets.find((pt) => pt.key === 'snail');
+          const magnetTargetX = snail ? snail.img.x : p.x;
+          const magnetTargetY = snail ? snail.img.y - 12 : p.y;
+          const mdx = magnetTargetX - c.img.x;
+          const mdy = magnetTargetY - c.img.y;
+          const dist = Math.hypot(mdx, mdy);
+          if (dist > 15 && dist < 480) {
+            c.img.x += (mdx / dist) * 90 * dt;
+            c.img.y += (mdy / dist) * 90 * dt;
+          }
+        }
+
         if (c.img.y >= c.groundY) {
           c.img.y = c.groundY;
           c.landed = true;
           c.img.rotation = 0.28; // gently resting feather tilt on ground
         }
       } else {
-        c.life -= dt;
+        // When resting over slime, coin life lasts more than double the time!
+        c.life -= overSlime ? worldDt * 0.45 : worldDt;
         if (c.life < 2.5) {
           c.img.setAlpha(Math.floor(c.life * 8) % 2 ? 0.2 : 1); // rapid urgent blink before vanishing
         }
@@ -11084,7 +18807,7 @@ export class AviaryScene extends Phaser.Scene {
           }
           this.birds.push(baby);
           s.eggMother = undefined;
-          this.toast(isPhoenixMother ? '🔥 A sacred Phoenix Chick hatched!' : baby.isMamaSpawn ? '🥚 A farm songbird chick hatched from Mama Dove!' : 'A baby songbird hatched!');
+          this.toast(isPhoenixMother ? '🔥 A sacred Phoenix Chick hatched!' : baby.isMamaSpawn ? '🥚 A farm songbird chick hatched from Mama Songbird!' : 'A baby songbird hatched!');
           this.refreshUi();
         } else if (s.eggT < 0) {
           s.eggT = 0;
@@ -11115,7 +18838,232 @@ export class AviaryScene extends Phaser.Scene {
       const state: ButtonState = isLocked
         ? 'locked'
         : (!s.enabled() || (s.gem ? this.gems : this.coins) < s.cost() ? 'disabled' : 'normal');
-      this.setBtn(s.btn, state);
+      if (s.btn.state !== state) {
+        this.setBtn(s.btn, state);
+        const titleCol = state === 'locked' ? '#e2e8f0' : state === 'disabled' ? '#f5ebd6' : '#4a2c12';
+        const subCol = state === 'locked' ? '#94a3b8' : state === 'disabled' ? '#fde68a' : '#7a4a22';
+        const tinyCol = state === 'locked' ? '#cbd5e1' : state === 'disabled' ? '#e5d5bc' : '#5a3a1c';
+        s.title?.setColor(titleCol);
+        s.sub?.setColor(subCol);
+        s.tiny?.setColor(tinyCol);
+      }
+    }
+
+    this.stage3D?.update(worldDt, dt);
+    this.shopHabitat3D?.update(dt);
+  }
+
+  /**
+   * Solid Entity Physics: Prevents entities (birds, pets, predators) from clipping through each other.
+   * If entities collide, they push apart elastically based on size and strength.
+   * If one entity is significantly stronger/heavier than the other (e.g. Adult vs Chick, Falcon vs Bird, Bird vs Butterfly),
+   * the weaker entity tumbles to the ground, shakes it off, and then flies back up!
+   */
+  private resolveEntityCollisions(dt: number) {
+    interface Collidable {
+      id: string;
+      x: number;
+      y: number;
+      radius: number;
+      strength: number;
+      isGrounded: boolean;
+      applyPush: (dx: number, dy: number) => void;
+      onKnockdown?: (srcX: number, srcY: number) => void;
+      canBeKnockedDown: boolean;
+    }
+
+    const collidables: Collidable[] = [];
+
+    // 1. Birds
+    for (let i = 0; i < this.birds.length; i++) {
+      const b = this.birds[i];
+      if (b.dead || b.hidden || !b.spr.active) continue;
+
+      const isResting = b.state === 'rest' || !!b.spot;
+      const isChick = b.stage === 0;
+      const isFledgling = b.stage === 1;
+      const isAdult = b.stage === 2;
+      const isKing = b.stage === 3 || b.isRoyal;
+      const isFalcon = b.species?.key === 'falcon';
+
+      const radius = isChick ? 13 : isFledgling ? 17 : isAdult ? 23 : isFalcon ? 28 : 25;
+      const strength = isFalcon ? 10.0 : isKing ? 7.5 : isAdult ? 5.0 : isFledgling ? 2.5 : 1.0;
+
+      const nearFood = this.foods.some((f) => !f.eaten && Math.hypot(f.img.x - b.spr.x, f.img.y - b.spr.y) < 48);
+      const isFeeding = b.state === 'seek' || b.state === 'groundForage' || nearFood;
+
+      collidables.push({
+        id: `bird_${i}`,
+        x: b.spr.x,
+        y: b.spr.y,
+        radius,
+        strength,
+        isGrounded: b.state === 'groundForage' || b.state === 'shakeOff',
+        applyPush: (dx, dy) => {
+          if (!isResting) {
+            const pushScale = isFeeding ? 0.22 : 1.0;
+            b.spr.x = Phaser.Math.Clamp(b.spr.x + dx * pushScale, 50, W - 50);
+            b.spr.y = Phaser.Math.Clamp(b.spr.y + dy * pushScale, 40, 615);
+          }
+        },
+        onKnockdown: (srcX, srcY) => {
+          if (!isFeeding) {
+            b.knockdown(srcX, srcY);
+          }
+        },
+        canBeKnockedDown: !isResting && !isFeeding && b.state !== 'tumble' && b.state !== 'shakeOff' && b.state !== 'tangled' && b.knockdownCooldown <= 0,
+      });
+    }
+
+    // 2. Pets
+    for (let i = 0; i < this.pets.length; i++) {
+      const p = this.pets[i];
+      if (p.fainted) continue;
+
+      if (p.key === 'butterfly') {
+        collidables.push({
+          id: `pet_butterfly_${i}`,
+          x: p.img.x,
+          y: p.img.y,
+          radius: 15,
+          strength: 0.4, // Very delicate and light
+          isGrounded: p.butterflyState === 'perched_flower' || (p.butterflyState as any) === 'shakeOff',
+          applyPush: (dx, dy) => {
+            p.img.x = Phaser.Math.Clamp(p.img.x + dx, 50, W - 50);
+            p.img.y = Phaser.Math.Clamp(p.img.y + dy, 60, 615);
+          },
+          onKnockdown: (srcX, srcY) => {
+            p.knockdown(srcX, srcY);
+          },
+          canBeKnockedDown: p.butterflyState !== 'tumble' && (p.butterflyState as any) !== 'shakeOff' && p.knockdownCooldown <= 0,
+        });
+      } else if (p.flyer) {
+        // Flying bird companions like Mama Dove
+        collidables.push({
+          id: `pet_flyer_${i}`,
+          x: p.flyer.spr.x,
+          y: p.flyer.spr.y,
+          radius: 25,
+          strength: 6.0,
+          isGrounded: false,
+          applyPush: (dx, dy) => {
+            p.flyer!.spr.x = Phaser.Math.Clamp(p.flyer!.spr.x + dx, 50, W - 50);
+            p.flyer!.spr.y = Phaser.Math.Clamp(p.flyer!.spr.y + dy, 40, 615);
+          },
+          canBeKnockedDown: false,
+        });
+      } else {
+        // Ground pets (Mossy the snail, Spiky hedgehog, Squirrel)
+        const isSnail = p.key === 'snail';
+        const isHedgehog = p.key === 'hedgehog';
+        collidables.push({
+          id: `pet_ground_${i}`,
+          x: p.img.x,
+          y: p.img.y - (isSnail ? 10 : 20),
+          radius: 22,
+          strength: isSnail ? 6.5 : isHedgehog ? 5.5 : 4.0,
+          isGrounded: true,
+          applyPush: (dx, dy) => {
+            p.img.x = Phaser.Math.Clamp(p.img.x + dx * 0.3, 50, W - 50);
+          },
+          canBeKnockedDown: false,
+        });
+      }
+    }
+
+    // 3. Predators
+    for (let i = 0; i < this.predators.length; i++) {
+      const pred = this.predators[i];
+      if (pred.dying || pred.gone) continue;
+
+      const isGlutton = pred.kind === 'glutton';
+      const isArboreal = pred.kind === 'spider' || pred.kind === 'snake';
+      const radius = isGlutton ? 45 : 32;
+      const strength = isGlutton ? 25.0 : 15.0;
+
+      collidables.push({
+        id: `pred_${i}`,
+        x: pred.spr.x,
+        y: pred.spr.y,
+        radius,
+        strength,
+        isGrounded: isArboreal,
+        applyPush: (dx, dy) => {
+          if (isArboreal) return;
+          pred.spr.x = Phaser.Math.Clamp(pred.spr.x + dx * 0.5, 60, W - 60);
+          pred.spr.y = Phaser.Math.Clamp(pred.spr.y + dy * 0.5, 40, 615);
+        },
+        canBeKnockedDown: false,
+      });
+    }
+
+    // Resolve pairwise collisions
+    for (let i = 0; i < collidables.length; i++) {
+      for (let j = i + 1; j < collidables.length; j++) {
+        const a = collidables[i];
+        const b = collidables[j];
+
+        // Do not physically push predators away from their bird prey or knock prey out of bite range
+        const isPredVsBird =
+          (a.id.startsWith('pred_') && b.id.startsWith('bird_')) ||
+          (b.id.startsWith('pred_') && a.id.startsWith('bird_'));
+        if (isPredVsBird) continue;
+
+        if (a.id.startsWith('bird_') && b.id.startsWith('bird_')) {
+          const ba = this.birds[parseInt(a.id.slice(5), 10)];
+          const bb = this.birds[parseInt(b.id.slice(5), 10)];
+          const aHunting = ba?.state === 'seek' && (ba.species.behavior === 'carnivore' || ba.species.behavior === 'apex');
+          const bHunting = bb?.state === 'seek' && (bb.species.behavior === 'carnivore' || bb.species.behavior === 'apex');
+          if (aHunting || bHunting) continue;
+        }
+
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const dist = Math.hypot(dx, dy);
+        const minDist = a.radius + b.radius;
+
+        if (dist < minDist && dist > 0.001) {
+          const overlap = minDist - dist;
+          const nx = dx / dist;
+          const ny = dy / dist;
+
+          // Mass distribution
+          let ratioA = a.isGrounded ? 0 : b.strength / (a.strength + b.strength);
+          let ratioB = b.isGrounded ? 0 : a.strength / (a.strength + b.strength);
+          if (a.isGrounded && !b.isGrounded) ratioB = 1.0;
+          if (b.isGrounded && !a.isGrounded) ratioA = 1.0;
+
+          // Solid separation push
+          a.applyPush(nx * overlap * ratioA, ny * overlap * ratioA);
+          b.applyPush(-nx * overlap * ratioB, -ny * overlap * ratioB);
+
+          // Predators colliding with birds or pets ALWAYS cause them to knockdown and tumble!
+          const isPredCollision = a.id.startsWith('pred_') || b.id.startsWith('pred_');
+          if (isPredCollision) {
+            const pred = a.id.startsWith('pred_') ? a : b;
+            const prey = a.id.startsWith('pred_') ? b : a;
+            if (prey.canBeKnockedDown && prey.onKnockdown) {
+              prey.onKnockdown(pred.x, pred.y);
+            }
+          } else {
+            // Knockdown check based on strength disparity
+            const strengthRatio = a.strength >= b.strength ? a.strength / b.strength : b.strength / a.strength;
+            if (strengthRatio >= 1.7) {
+              const stronger = a.strength >= b.strength ? a : b;
+              const weaker = a.strength >= b.strength ? b : a;
+
+              if (weaker.canBeKnockedDown && weaker.onKnockdown) {
+                weaker.onKnockdown(stronger.x, stronger.y);
+              }
+            } else {
+              // Similar strength bump: soft gentle push & bump sound
+              if (Math.random() < 0.10) {
+                playEntityBumpSound();
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

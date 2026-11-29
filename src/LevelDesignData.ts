@@ -6,17 +6,32 @@
 
 export type TreeStyle = 'oak' | 'birch' | 'mangrove' | 'kapok' | 'sakura' | 'pine' | 'basalt';
 
+export type FoliageType = 'default' | 'leaves' | 'blossoms' | 'pine_needles' | 'moss_vines' | 'none';
+
+export type NestStyle = 'twig_cup' | 'moss_cradle' | 'blossom_bowl' | 'woven_basket' | 'bark_hollow';
+
 export interface BranchDef {
   x: number;              // Perch X coordinate (where birds sit/feed)
   y: number;              // Perch Y coordinate
   nest: boolean;          // Whether an egg nest is attached here
   nestX?: number;         // Custom X position of the nest bowl (defaults to x)
   nestY?: number;         // Custom Y position of the nest bowl (defaults to y)
-  from: [number, number]; // [x, y] coordinates on the trunk where branch sprouts
+  nestStyle?: NestStyle;  // Visual style of the nest at this spot
+  nestScale?: number;     // Scale multiplier for the nest (0.6 to 1.5, default 1.0)
+  from: [number, number]; // [x, y] coordinates on the trunk or parent branch where branch sprouts
   startW: number;         // Thickness at the trunk socket (e.g. 28-36)
   endW: number;           // Thickness at the branch tip (e.g. 12-16)
   isBirch?: boolean;      // White birch paper bark texture
   leaves?: boolean;       // Whether leafy foliage sprouts on this branch (defaults to true)
+  
+  // Advanced branching system
+  parentBranchIndex?: number; // If set, sprouts from another branch as a fork or sub-branch
+  tSocket?: number;           // Parametric attachment ratio along parent branch curve (0.1 to 0.9, default 0.6)
+  curve?: number;             // Curvature / arch / droop offset in pixels (-80 to +80, default 0)
+  depth?: number;             // 3D Z-depth layer offset (-1.5 to +0.8, default 0)
+  foliageType?: FoliageType;  // Foliage style: leaves, blossoms, pine_needles, moss_vines, none
+  foliageScale?: number;      // Foliage cluster scale multiplier (0.4 to 2.5, default 1.0)
+  subBranchCount?: number;    // Number of offshoot sub-branches/twigs on this bough (0 to 5, default 2)
 }
 
 export interface TreeDef {
@@ -32,6 +47,13 @@ export interface TreeDef {
   canopyRadius?: number;  // Spread radius of the canopy foliage (e.g. 60 to 360, default 180)
   leafDensity?: number;   // Density multiplier for leaves (e.g. 0.3 to 2.5, default 1.0)
   branches: BranchDef[];  // Perches & branches attached to this tree
+
+  // Advanced organic trunk sculpting
+  trunkLean?: number;     // Horizontal lean offset at trunk crown (-120 to +120 px, default 0)
+  trunkCurve?: number;    // Mid-trunk curvature/bowing offset (-100 to +100 px, default 0)
+  trunkWidth?: number;    // Trunk girth multiplier (0.5 to 2.5, default 1.0)
+  rootFlare?: number;     // Root buttress flare spread multiplier (0.5 to 3.0, default 1.0)
+  forkTrunk?: boolean;    // Whether trunk splits into a majestic Y-fork bough
 }
 
 export interface FreePerchDef {
@@ -117,26 +139,36 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           id: 'tree_w1_oak',
           name: 'Grandfather Oak',
           style: 'oak',
-          trunkX: 140,
+          trunkX: 145,
+          trunkLean: 24,
+          trunkCurve: 16,
+          trunkWidth: 1.12,
+          rootFlare: 1.35,
+          forkTrunk: true,
           branches: [
-            { x: 260, y: 320, nest: false, from: [150, 390], startW: 30, endW: 14, isBirch: false },
-            { x: 320, y: 430, nest: true,  from: [165, 470], startW: 34, endW: 16, isBirch: false },
-            { x: 230, y: 520, nest: false, from: [160, 550], startW: 28, endW: 14, isBirch: false },
-            { x: 65,  y: 400, nest: false, from: [120, 440], startW: 28, endW: 14, isBirch: false },
-            { x: 390, y: 460, nest: true,  from: [180, 510], startW: 34, endW: 16, isBirch: false },
+            { x: 275, y: 315, nest: false, from: [158, 375], startW: 32, endW: 15, curve: -18, subBranchCount: 3, isBirch: false },
+            { x: 335, y: 425, nest: true, nestStyle: 'twig_cup', from: [165, 465], startW: 36, endW: 17, curve: -14, subBranchCount: 3, isBirch: false },
+            { x: 235, y: 520, nest: false, from: [162, 548], startW: 28, endW: 14, curve: -10, subBranchCount: 2, isBirch: false },
+            { x: 65,  y: 395, nest: false, from: [128, 435], startW: 28, endW: 14, curve: 14, subBranchCount: 2, isBirch: false },
+            { x: 410, y: 465, nest: true, nestStyle: 'moss_cradle', parentBranchIndex: 1, tSocket: 0.58, from: [265, 440], startW: 24, endW: 13, curve: 16, subBranchCount: 2, isBirch: false },
           ],
         },
         {
           id: 'tree_w1_birch',
           name: 'Silver Birch',
           style: 'birch',
-          trunkX: 1140,
+          trunkX: 1135,
+          trunkLean: -22,
+          trunkCurve: -14,
+          trunkWidth: 0.96,
+          rootFlare: 1.2,
+          forkTrunk: true,
           branches: [
-            { x: 1020, y: 330, nest: false, from: [1125, 380], startW: 24, endW: 12, isBirch: true },
-            { x: 950,  y: 420, nest: true,  from: [1120, 460], startW: 28, endW: 15, isBirch: true },
-            { x: 1220, y: 400, nest: false, from: [1155, 440], startW: 24, endW: 12, isBirch: true },
-            { x: 880,  y: 480, nest: true,  from: [1115, 520], startW: 28, endW: 15, isBirch: true },
-            { x: 1060, y: 530, nest: false, from: [1130, 560], startW: 24, endW: 12, isBirch: true },
+            { x: 1015, y: 325, nest: false, from: [1118, 375], startW: 26, endW: 12, curve: 16, subBranchCount: 3, isBirch: true },
+            { x: 945,  y: 420, nest: true, nestStyle: 'woven_basket', from: [1118, 458], startW: 30, endW: 15, curve: 14, subBranchCount: 3, isBirch: true },
+            { x: 1218, y: 395, nest: false, from: [1148, 438], startW: 24, endW: 12, curve: -12, subBranchCount: 2, isBirch: true },
+            { x: 870,  y: 475, nest: true, nestStyle: 'blossom_bowl', parentBranchIndex: 1, tSocket: 0.62, from: [1010, 435], startW: 22, endW: 12, curve: -16, subBranchCount: 2, isBirch: true },
+            { x: 1055, y: 525, nest: false, from: [1124, 555], startW: 25, endW: 12, curve: 10, subBranchCount: 2, isBirch: true },
           ],
         },
       ],
@@ -161,12 +193,16 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           name: 'Stilt Mangrove',
           style: 'mangrove',
           trunkX: 120,
+          trunkLean: 28,
+          trunkCurve: 18,
+          rootFlare: 1.5,
+          forkTrunk: true,
           branches: [
-            { x: 240, y: 310, nest: false, from: [120, 350], startW: 32, endW: 15, isBirch: false },
-            { x: 310, y: 410, nest: true,  from: [130, 430], startW: 36, endW: 16, isBirch: false },
-            { x: 70,  y: 380, nest: false, from: [110, 410], startW: 28, endW: 14, isBirch: false },
-            { x: 380, y: 480, nest: true,  from: [140, 490], startW: 36, endW: 16, isBirch: false },
-            { x: 210, y: 530, nest: false, from: [130, 520], startW: 28, endW: 14, isBirch: false },
+            { x: 240, y: 310, nest: false, from: [120, 350], startW: 32, endW: 15, curve: -16, subBranchCount: 3, isBirch: false },
+            { x: 310, y: 410, nest: true, nestStyle: 'moss_cradle', from: [130, 430], startW: 36, endW: 16, curve: -12, subBranchCount: 3, isBirch: false },
+            { x: 70,  y: 380, nest: false, from: [110, 410], startW: 28, endW: 14, curve: 14, subBranchCount: 2, isBirch: false },
+            { x: 385, y: 475, nest: true, nestStyle: 'woven_basket', parentBranchIndex: 1, tSocket: 0.6, from: [245, 420], startW: 24, endW: 13, curve: 16, subBranchCount: 2, isBirch: false },
+            { x: 210, y: 530, nest: false, from: [130, 520], startW: 28, endW: 14, curve: -10, subBranchCount: 2, isBirch: false },
           ],
         },
         {
@@ -174,12 +210,17 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           name: 'Giant Kapok',
           style: 'kapok',
           trunkX: 880,
+          trunkLean: -24,
+          trunkCurve: -16,
+          trunkWidth: 1.15,
+          rootFlare: 1.6,
+          forkTrunk: true,
           branches: [
-            { x: 760,  y: 330, nest: false, from: [860, 360], startW: 34, endW: 15, isBirch: false },
-            { x: 690,  y: 420, nest: true,  from: [850, 440], startW: 38, endW: 17, isBirch: false },
-            { x: 990,  y: 360, nest: false, from: [910, 390], startW: 30, endW: 14, isBirch: false },
-            { x: 620,  y: 490, nest: true,  from: [840, 500], startW: 36, endW: 16, isBirch: false },
-            { x: 800,  y: 530, nest: false, from: [860, 530], startW: 30, endW: 14, isBirch: false },
+            { x: 760,  y: 330, nest: false, from: [860, 360], startW: 34, endW: 15, curve: 16, subBranchCount: 3, isBirch: false },
+            { x: 690,  y: 420, nest: true, nestStyle: 'moss_cradle', from: [850, 440], startW: 38, endW: 17, curve: 14, subBranchCount: 3, isBirch: false },
+            { x: 990,  y: 360, nest: false, from: [910, 390], startW: 30, endW: 14, curve: -14, subBranchCount: 2, isBirch: false },
+            { x: 615,  y: 485, nest: true, nestStyle: 'bark_hollow', parentBranchIndex: 1, tSocket: 0.62, from: [740, 430], startW: 26, endW: 14, curve: -14, subBranchCount: 2, isBirch: false },
+            { x: 800,  y: 530, nest: false, from: [860, 530], startW: 30, endW: 14, curve: 10, subBranchCount: 2, isBirch: false },
           ],
         },
       ],
@@ -205,12 +246,16 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           name: 'Weeping Sakura',
           style: 'sakura',
           trunkX: 340,
+          trunkLean: 32,
+          trunkCurve: -22,
+          rootFlare: 1.35,
+          forkTrunk: true,
           branches: [
-            { x: 210, y: 360, nest: false, from: [330, 390], startW: 28, endW: 14, isBirch: false },
-            { x: 460, y: 390, nest: true,  from: [360, 430], startW: 34, endW: 16, isBirch: false },
-            { x: 130, y: 440, nest: false, from: [320, 450], startW: 28, endW: 14, isBirch: false },
-            { x: 530, y: 470, nest: true,  from: [370, 490], startW: 34, endW: 16, isBirch: false },
-            { x: 270, y: 520, nest: false, from: [340, 520], startW: 26, endW: 13, isBirch: false },
+            { x: 210, y: 360, nest: false, from: [330, 390], startW: 28, endW: 14, curve: 18, subBranchCount: 3, isBirch: false },
+            { x: 460, y: 390, nest: true, nestStyle: 'blossom_bowl', from: [360, 430], startW: 34, endW: 16, curve: -16, subBranchCount: 3, isBirch: false },
+            { x: 130, y: 440, nest: false, from: [320, 450], startW: 28, endW: 14, curve: 14, subBranchCount: 2, isBirch: false },
+            { x: 535, y: 465, nest: true, nestStyle: 'blossom_bowl', parentBranchIndex: 1, tSocket: 0.58, from: [420, 405], startW: 24, endW: 13, curve: 16, subBranchCount: 2, isBirch: false },
+            { x: 270, y: 520, nest: false, from: [340, 520], startW: 26, endW: 13, curve: 10, subBranchCount: 2, isBirch: false },
           ],
         },
         {
@@ -218,12 +263,16 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           name: 'Sculpted Matsu Pine',
           style: 'pine',
           trunkX: 1060,
+          trunkLean: -28,
+          trunkCurve: 20,
+          rootFlare: 1.4,
+          forkTrunk: true,
           branches: [
-            { x: 910,  y: 310, nest: false, from: [1060, 350], startW: 30, endW: 15, isBirch: false },
-            { x: 870,  y: 410, nest: true,  from: [1040, 430], startW: 34, endW: 16, isBirch: false },
-            { x: 1190, y: 360, nest: false, from: [1080, 400], startW: 28, endW: 14, isBirch: false },
-            { x: 800,  y: 490, nest: true,  from: [1030, 500], startW: 36, endW: 16, isBirch: false },
-            { x: 980,  y: 530, nest: false, from: [1050, 540], startW: 28, endW: 14, isBirch: false },
+            { x: 910,  y: 310, nest: false, from: [1060, 350], startW: 30, endW: 15, curve: 16, subBranchCount: 3, isBirch: false },
+            { x: 870,  y: 410, nest: true, nestStyle: 'twig_cup', from: [1040, 430], startW: 34, endW: 16, curve: 14, subBranchCount: 3, isBirch: false },
+            { x: 1190, y: 360, nest: false, from: [1080, 400], startW: 28, endW: 14, curve: -14, subBranchCount: 2, isBirch: false },
+            { x: 795,  y: 485, nest: true, nestStyle: 'woven_basket', parentBranchIndex: 1, tSocket: 0.62, from: [935, 420], startW: 25, endW: 14, curve: -14, subBranchCount: 2, isBirch: false },
+            { x: 980,  y: 530, nest: false, from: [1050, 540], startW: 28, endW: 14, curve: 10, subBranchCount: 2, isBirch: false },
           ],
         },
       ],
@@ -248,12 +297,16 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           name: 'Obsidian Column Spire (Left)',
           style: 'basalt',
           trunkX: 215,
+          trunkLean: 22,
+          trunkCurve: 14,
+          rootFlare: 1.45,
+          forkTrunk: true,
           branches: [
-            { x: 130, y: 410, nest: false, from: [205, 440], startW: 32, endW: 15, isBirch: false },
-            { x: 360, y: 390, nest: true,  from: [235, 430], startW: 36, endW: 16, isBirch: false },
-            { x: 250, y: 310, nest: false, from: [220, 350], startW: 28, endW: 14, isBirch: false },
-            { x: 160, y: 520, nest: false, from: [210, 545], startW: 28, endW: 14, isBirch: false },
-            { x: 320, y: 490, nest: true,  from: [235, 510], startW: 34, endW: 16, isBirch: false },
+            { x: 130, y: 410, nest: false, from: [205, 440], startW: 32, endW: 15, curve: 14, subBranchCount: 2, isBirch: false },
+            { x: 360, y: 390, nest: true, nestStyle: 'bark_hollow', from: [235, 430], startW: 36, endW: 16, curve: -14, subBranchCount: 3, isBirch: false },
+            { x: 250, y: 310, nest: false, from: [220, 350], startW: 28, endW: 14, curve: -12, subBranchCount: 2, isBirch: false },
+            { x: 160, y: 520, nest: false, from: [210, 545], startW: 28, endW: 14, curve: 10, subBranchCount: 2, isBirch: false },
+            { x: 320, y: 490, nest: true, nestStyle: 'twig_cup', from: [235, 510], startW: 34, endW: 16, curve: -12, subBranchCount: 2, isBirch: false },
           ],
         },
         {
@@ -261,12 +314,16 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
           name: 'Obsidian Column Spire (Right)',
           style: 'basalt',
           trunkX: 980,
+          trunkLean: -22,
+          trunkCurve: -14,
+          rootFlare: 1.45,
+          forkTrunk: true,
           branches: [
-            { x: 870,  y: 320, nest: false, from: [965, 360], startW: 32, endW: 15, isBirch: false },
-            { x: 840,  y: 420, nest: true,  from: [960, 450], startW: 36, endW: 16, isBirch: false },
-            { x: 1120, y: 340, nest: false, from: [995, 370], startW: 28, endW: 14, isBirch: false },
-            { x: 870,  y: 500, nest: true,  from: [965, 520], startW: 34, endW: 16, isBirch: false },
-            { x: 1090, y: 470, nest: false, from: [990, 490], startW: 28, endW: 14, isBirch: false },
+            { x: 870,  y: 320, nest: false, from: [965, 360], startW: 32, endW: 15, curve: 14, subBranchCount: 2, isBirch: false },
+            { x: 840,  y: 420, nest: true, nestStyle: 'bark_hollow', from: [960, 450], startW: 36, endW: 16, curve: 14, subBranchCount: 3, isBirch: false },
+            { x: 1120, y: 340, nest: false, from: [995, 370], startW: 28, endW: 14, curve: -14, subBranchCount: 2, isBirch: false },
+            { x: 870,  y: 500, nest: true, nestStyle: 'twig_cup', from: [965, 520], startW: 34, endW: 16, curve: 12, subBranchCount: 2, isBirch: false },
+            { x: 1090, y: 470, nest: false, from: [990, 490], startW: 28, endW: 14, curve: -12, subBranchCount: 2, isBirch: false },
           ],
         },
       ],
@@ -291,11 +348,15 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
         name: 'Abyssal Titan Roost (Left)',
         style: 'basalt',
         trunkX: 180,
+        trunkLean: 24,
+        trunkCurve: 16,
+        rootFlare: 1.5,
+        forkTrunk: true,
         branches: [
-          { x: 110, y: 400, nest: false, from: [170, 430], startW: 34, endW: 16, isBirch: false },
-          { x: 330, y: 380, nest: true,  from: [200, 420], startW: 36, endW: 16, isBirch: false },
-          { x: 220, y: 300, nest: false, from: [185, 340], startW: 28, endW: 14, isBirch: false },
-          { x: 300, y: 480, nest: true,  from: [200, 500], startW: 34, endW: 16, isBirch: false },
+          { x: 110, y: 400, nest: false, from: [170, 430], startW: 34, endW: 16, curve: 14, subBranchCount: 2, isBirch: false },
+          { x: 330, y: 380, nest: true, nestStyle: 'bark_hollow', from: [200, 420], startW: 36, endW: 16, curve: -14, subBranchCount: 3, isBirch: false },
+          { x: 220, y: 300, nest: false, from: [185, 340], startW: 28, endW: 14, curve: -12, subBranchCount: 2, isBirch: false },
+          { x: 300, y: 480, nest: true, nestStyle: 'twig_cup', from: [200, 500], startW: 34, endW: 16, curve: -12, subBranchCount: 2, isBirch: false },
         ],
       },
       {
@@ -303,11 +364,15 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
         name: 'Abyssal Titan Roost (Right)',
         style: 'basalt',
         trunkX: 1020,
+        trunkLean: -24,
+        trunkCurve: -16,
+        rootFlare: 1.5,
+        forkTrunk: true,
         branches: [
-          { x: 910,  y: 300, nest: false, from: [1005, 340], startW: 30, endW: 15, isBirch: false },
-          { x: 880,  y: 400, nest: true,  from: [1000, 430], startW: 36, endW: 16, isBirch: false },
-          { x: 1120, y: 360, nest: false, from: [1035, 390], startW: 28, endW: 14, isBirch: false },
-          { x: 900,  y: 490, nest: true,  from: [1005, 510], startW: 34, endW: 16, isBirch: false },
+          { x: 910,  y: 300, nest: false, from: [1005, 340], startW: 30, endW: 15, curve: 14, subBranchCount: 2, isBirch: false },
+          { x: 880,  y: 400, nest: true, nestStyle: 'bark_hollow', from: [1000, 430], startW: 36, endW: 16, curve: 14, subBranchCount: 3, isBirch: false },
+          { x: 1120, y: 360, nest: false, from: [1035, 390], startW: 28, endW: 14, curve: -14, subBranchCount: 2, isBirch: false },
+          { x: 900,  y: 490, nest: true, nestStyle: 'twig_cup', from: [1005, 510], startW: 34, endW: 16, curve: 12, subBranchCount: 2, isBirch: false },
         ],
       },
     ],
@@ -320,7 +385,7 @@ export function getDefaultLevelDesign(worldId: number, levelKey: string): LevelL
   };
 }
 
-const STORAGE_PREFIX = 'insaterrarium_layout_v1_';
+const STORAGE_PREFIX = 'insaterrarium_layout_v2_';
 
 /**
  * Calculates the exact horizontal trunk bark edge coordinate for any tree style at height Y.
