@@ -41,7 +41,7 @@ const game = new Phaser.Game({
   parent: 'game',
   width: W,
   height: H,
-  backgroundColor: '#59b8f2',
+  backgroundColor: '#000000',
   render: {
     antialias: true,
     antialiasGL: true,
@@ -51,8 +51,12 @@ const game = new Phaser.Game({
   audio: {
     noAudio: true,
   },
-  scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+  scale: { mode: Phaser.Scale.NONE, autoCenter: Phaser.Scale.NO_CENTER },
   scene: [MenuScene, AviaryScene],
+});
+
+window.addEventListener('resize', () => {
+  game.scale.updateBounds();
 });
 
 (window as any).game = game;

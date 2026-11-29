@@ -8,23 +8,28 @@ import {
   playBirdChirpSound,
   playSpeciesBirdSound,
 } from './audio';
+import { loadSave, getWorldAndStage, THEMES, WORLDS } from './data';
 
 const FONT = 'Trebuchet MS, Verdana, sans-serif';
 
 export interface BirdSpeciesOption {
   key: string;
   name: string;
+  minWorld: number;
+  minStage?: number;
   commonFlock: boolean;
 }
 
 export const FEEDER_SPECIES: BirdSpeciesOption[] = [
-  { key: 'sparrow', name: 'Meadow Sparrow', commonFlock: true },
-  { key: 'canary', name: 'Yellow Canary', commonFlock: true },
-  { key: 'nightingale', name: 'Purple Nightingale', commonFlock: true },
-  { key: 'mama', name: 'Rosy Finch', commonFlock: true },
-  { key: 'toucan', name: 'Rainbow Toucan', commonFlock: false },
-  { key: 'owl', name: 'Wise Pygmy Owl', commonFlock: false },
-  { key: 'crow', name: 'Backyard Crow', commonFlock: false },
+  { key: 'sparrow', name: 'Songbird', minWorld: 1, commonFlock: true },
+  { key: 'piranha_finch', name: 'Peregrine Falcon', minWorld: 2, commonFlock: false },
+  { key: 'canary', name: 'Yellow Canary', minWorld: 2, commonFlock: true },
+  { key: 'mama', name: 'Mama Songbird', minWorld: 3, commonFlock: true },
+  { key: 'forest_falcon', name: 'Forest Falcon', minWorld: 3, commonFlock: false },
+  { key: 'tree_creeper', name: 'Tree Creeper', minWorld: 3, commonFlock: true },
+  { key: 'toucan', name: 'Rainbow Toucan', minWorld: 3, commonFlock: false },
+  { key: 'owl', name: 'Great Horned Owl', minWorld: 4, commonFlock: false },
+  { key: 'phoenix', name: 'Golden Phoenix', minWorld: 4, commonFlock: false },
 ];
 
 export type SeedType = 'sunflower' | 'millet' | 'berry' | 'pumpkin';
@@ -150,9 +155,22 @@ export class MenuFeederCamera {
   // 2D Overlays & HUD
   private statusLabel!: Phaser.GameObjects.Text;
   private seedCountLabel!: Phaser.GameObjects.Text;
+  private clockLabel!: Phaser.GameObjects.Text;
+  private zoomLabel!: Phaser.GameObjects.Text;
   private recDot!: Phaser.GameObjects.Arc;
   private interactiveZone!: Phaser.GameObjects.Zone;
   private isDestroyed = false;
+
+  // World progression & dynamic camera state
+  private unlockedWorldId = 1;
+  private unlockedStageNum = 1;
+  private isZoomedIn = false;
+  private camZoomLerp = 0;
+  private camTime = 0;
+  private hangingBell?: THREE.Group;
+  private pollenMotes: { mesh: THREE.Mesh; basePos: THREE.Vector3; speed: number; phase: number }[] = [];
+  private raycaster = new THREE.Raycaster();
+  private lastClockStr = '';
 
   constructor(
     scene: Phaser.Scene,
@@ -173,16 +191,23 @@ export class MenuFeederCamera {
 
     this.container = scene.add.container(0, 0);
 
-    // 1. Initialize Three.js Scene and Wide-Angle Fisheye Camera framing the Cedar Birdhouse Feeder
+    const save = loadSave();
+    const maxLvl = Math.max(1, save.level ?? 1);
+    const ws = getWorldAndStage(maxLvl);
+    this.unlockedWorldId = ws.worldId;
+    this.unlockedStageNum = ws.stageNum;
+    const theme = THEMES[Math.min(THEMES.length - 1, Math.max(0, ws.worldId - 1))];
+
+    // 1. Initialize Three.js Scene and Wide-Angle Smart Feeder Camera (mounted inside feeder looking out)
     this.threeScene = new THREE.Scene();
-    this.threeScene.fog = new THREE.Fog(0xdbeafe, 10, 26);
-    this.camera = new THREE.PerspectiveCamera(58, width / height, 0.1, 80);
-    this.camera.position.set(0, 1.18, 5.75);
-    this.camera.lookAt(0, -0.12, 0.25);
+    this.threeScene.fog = new THREE.Fog(theme.sky2, 9, 24);
+    this.camera = new THREE.PerspectiveCamera(64, width / height, 0.1, 80);
+    this.camera.position.set(0, 0.86, 3.45);
+    this.camera.lookAt(0, -0.22, -0.15);
 
     this.setupLighting();
     this.initSeedAssets();
-    this.build3DFeederEnvironment();
+    this.build3DFeederEnvironment(theme);
     this.setupPerchSlots();
 
     // Populate initial rich batch of physical seeds in the bowl
@@ -195,7 +220,7 @@ export class MenuFeederCamera {
     }
     this.canvasTex = scene.textures.createCanvas(texKey, this.rtW, this.rtH) ?? undefined;
 
-    this.threeScene.background = this.buildBackdropTexture(this.rtW, this.rtH);
+    this.threeScene.background = this.buildBackdropTexture(this.rtW, this.rtH, theme);
 
     if (this.canvasTex) {
       this.displayImage = scene.add
@@ -211,26 +236,28 @@ export class MenuFeederCamera {
     this.spawnInitialVisitors();
   }
 
-  /** Background garden sky and sunlit meadow gradient */
-  private buildBackdropTexture(width: number, height: number): THREE.CanvasTexture {
+  /** Background garden sky and sunlit meadow gradient matched to unlocked world theme */
+  private buildBackdropTexture(width: number, height: number, theme = THEMES[0]): THREE.CanvasTexture {
     const cv = document.createElement('canvas');
     cv.width = width;
     cv.height = height;
     const ctx = cv.getContext('2d')!;
 
+    const hexCss = (c: number) => '#' + c.toString(16).padStart(6, '0');
+
     // Crisp sunlit sky-to-meadow gradient
     const sky = ctx.createLinearGradient(0, 0, 0, height);
-    sky.addColorStop(0, '#5bb5f2');
-    sky.addColorStop(0.42, '#bae6fd');
-    sky.addColorStop(0.75, '#dcfce7');
-    sky.addColorStop(1, '#86efac');
+    sky.addColorStop(0, hexCss(theme.sky1));
+    sky.addColorStop(0.48, hexCss(theme.sky2));
+    sky.addColorStop(0.80, hexCss(theme.hillFar));
+    sky.addColorStop(1, hexCss(theme.ground));
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, width, height);
 
     // Warm sunbeams from upper left
-    const sun = ctx.createRadialGradient(width * 0.18, height * 0.10, 0, width * 0.18, height * 0.10, width * 0.65);
+    const sun = ctx.createRadialGradient(width * 0.18, height * 0.10, 0, width * 0.18, height * 0.10, width * 0.7);
     sun.addColorStop(0, 'rgba(254, 249, 195, 0.85)');
-    sun.addColorStop(0.4, 'rgba(254, 240, 138, 0.28)');
+    sun.addColorStop(0.4, 'rgba(254, 240, 138, 0.25)');
     sun.addColorStop(1, 'rgba(254, 240, 138, 0)');
     ctx.fillStyle = sun;
     ctx.fillRect(0, 0, width, height);
@@ -347,12 +374,12 @@ export class MenuFeederCamera {
     return this.bowlFloorCenterY + 0.30 * (normR * normR);
   }
 
-  /** Builds the 3D Backyard Sanctuary, Cozy Cedar Birdhouse Feeder, and Glazed Seed Bowl */
-  private build3DFeederEnvironment() {
+  /** Builds the 3D Backyard Sanctuary, Cozy Cedar Birdhouse Gazebo, and Glazed Seed Bowl */
+  private build3DFeederEnvironment(theme = THEMES[0]) {
     // --- A. 3D Backyard Forest & Sunlit Meadow ---
     const bgGroup = new THREE.Group();
-    const hillMat1 = new THREE.MeshStandardMaterial({ color: 0x4ade80, roughness: 0.95 });
-    const hillMat2 = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.95 });
+    const hillMat1 = new THREE.MeshStandardMaterial({ color: theme.hillFar, roughness: 0.95 });
+    const hillMat2 = new THREE.MeshStandardMaterial({ color: theme.hillNear, roughness: 0.95 });
     const hill1 = new THREE.Mesh(new THREE.SphereGeometry(8.5, 24, 16), hillMat1);
     hill1.scale.set(2.2, 0.38, 0.7);
     hill1.position.set(-3.2, -3.5, -9.5);
@@ -363,8 +390,8 @@ export class MenuFeederCamera {
     bgGroup.add(hill2);
 
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.9 });
-    const pineMat1 = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.85 });
-    const pineMat2 = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.85 });
+    const pineMat1 = new THREE.MeshStandardMaterial({ color: theme.leaf[0], roughness: 0.85 });
+    const pineMat2 = new THREE.MeshStandardMaterial({ color: theme.leaf[1], roughness: 0.85 });
     const treeSpecs: [number, number, number, number][] = [
       [-6.8, -2.2, -9.5, 1.3],
       [-4.6, -2.0, -11.0, 1.5],
@@ -391,50 +418,109 @@ export class MenuFeederCamera {
     }
     this.threeScene.add(bgGroup);
 
-    // --- B. Cozy Bird-Buddy Cedar Feeder House ---
+    // --- B. Cozy Bird-Buddy Cedar Feeder Deck & Eave Framing (from inside-feeder wide-angle lens) ---
     const platformGroup = new THREE.Group();
     const cedarMat = new THREE.MeshStandardMaterial({ color: 0x7c3f1d, roughness: 0.84, metalness: 0.02 });
     const darkOakMat = new THREE.MeshStandardMaterial({ color: 0x3b1f0e, roughness: 0.88 });
     const roofShingleMat = new THREE.MeshStandardMaterial({ color: 0x573018, roughness: 0.82 });
     const mossMat = new THREE.MeshStandardMaterial({ color: 0x4d7c0f, roughness: 0.9 });
 
-    // Sculpted Cedar Base Deck (compact 4.2 x 2.35 so birds never clip)
-    const deck = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.22, 2.35), cedarMat);
+    // Sculpted Cedar Base Deck
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.24, 2.5), cedarMat);
     deck.position.set(0, -1.04, 0.25);
     platformGroup.add(deck);
 
-    // Front bevel lip & rounded front perch dowel
-    const railFront = new THREE.Mesh(new THREE.BoxGeometry(4.26, 0.08, 0.12), darkOakMat);
-    railFront.position.set(0, -0.91, 1.38);
+    // Rounded Front Perch Dowel right in front of the seed bowl
+    const railFront = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 4.4, 12), darkOakMat);
+    railFront.rotation.z = Math.PI / 2;
+    railFront.position.set(0, -0.88, 1.44);
     platformGroup.add(railFront);
 
-    // Central Cedar Mounting Post
-    const mainPost = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.24, 2.2, 16), darkOakMat);
-    mainPost.position.set(0, -2.18, 0.25);
-    platformGroup.add(mainPost);
+    // Subtle Cedar Roof Eave framing only the very top-left/top-right of the wide-angle lens
+    const eaveBar = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.14, 0.55), roofShingleMat);
+    eaveBar.position.set(0, 2.15, 1.45);
+    eaveBar.rotation.x = 0.25;
+    platformGroup.add(eaveBar);
 
-    // Natural Branch Perches with Leaves on Left & Right
-    const leafMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.72 });
+    // Mossy accents on deck corners
+    for (const mx of [-1.78, 1.78]) {
+      const moss = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6), mossMat);
+      moss.scale.set(1.4, 0.35, 0.9);
+      moss.position.set(mx, -0.90, 1.08);
+      platformGroup.add(moss);
+    }
+
+    // Hanging Brass & Acorn Suet Bell gently swaying in the upper-right foreground
+    const bellGroup = new THREE.Group();
+    bellGroup.position.set(1.52, 1.95, 0.15);
+    const chain = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.015, 0.015, 0.62, 6),
+      new THREE.MeshStandardMaterial({ color: 0xd4a034, metalness: 0.75, roughness: 0.3 })
+    );
+    chain.position.y = -0.31;
+    bellGroup.add(chain);
+    const bellCap = new THREE.Mesh(
+      new THREE.ConeGeometry(0.20, 0.15, 12),
+      new THREE.MeshStandardMaterial({ color: 0xb45309, metalness: 0.45, roughness: 0.35 })
+    );
+    bellCap.position.y = -0.64;
+    bellGroup.add(bellCap);
+    const suetBall = new THREE.Mesh(
+      new THREE.SphereGeometry(0.15, 10, 8),
+      new THREE.MeshStandardMaterial({ color: 0xfde047, roughness: 0.85 })
+    );
+    suetBall.position.y = -0.77;
+    bellGroup.add(suetBall);
+    platformGroup.add(bellGroup);
+    this.hangingBell = bellGroup;
+
+    // Natural Branch Perches with Leaves & Blossoms framing Left & Right edges
+    const leafMat = new THREE.MeshStandardMaterial({ color: theme.leaf[2], roughness: 0.72 });
     const flowerMat = new THREE.MeshStandardMaterial({ color: 0xfde047, roughness: 0.5 });
     for (const side of [-1, 1]) {
       const branch = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.085, 1.05, 10), darkOakMat);
       branch.rotation.z = side * 1.15;
-      branch.position.set(side * 2.08, -0.58, 0.15);
+      branch.position.set(side * 1.98, -0.58, 0.05);
       platformGroup.add(branch);
 
       for (let li = 0; li < 3; li++) {
         const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), leafMat);
         leaf.scale.set(1.5, 0.4, 0.85);
-        leaf.position.set(side * (2.25 + li * 0.14), -0.34 + li * 0.08, 0.18 + (li - 1) * 0.12);
+        leaf.position.set(side * (2.15 + li * 0.14), -0.34 + li * 0.08, 0.08 + (li - 1) * 0.12);
         leaf.rotation.z = side * (0.4 - li * 0.2);
         platformGroup.add(leaf);
       }
       const blossom = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 6), flowerMat);
-      blossom.position.set(side * 2.48, -0.26, 0.22);
+      blossom.position.set(side * 2.38, -0.26, 0.12);
       platformGroup.add(blossom);
     }
 
     this.threeScene.add(platformGroup);
+
+    // --- D. Floating Sunlit 3D Pollen / Forest Motes ---
+    const moteGeo = new THREE.SphereGeometry(0.024, 6, 4);
+    const moteMat = new THREE.MeshBasicMaterial({
+      color: 0xfef9c3,
+      transparent: true,
+      opacity: 0.72,
+    });
+    this.pollenMotes = [];
+    for (let i = 0; i < 16; i++) {
+      const mesh = new THREE.Mesh(moteGeo, moteMat);
+      const basePos = new THREE.Vector3(
+        (Math.random() - 0.5) * 4.8,
+        -0.4 + Math.random() * 2.2,
+        -1.5 + Math.random() * 2.8
+      );
+      mesh.position.copy(basePos);
+      this.threeScene.add(mesh);
+      this.pollenMotes.push({
+        mesh,
+        basePos,
+        speed: 0.45 + Math.random() * 0.65,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
 
     // --- C. Sculpted Glazed Ceramic Seed Bowl (compact radius 1.85) ---
     this.bowlMesh = new THREE.Group();
@@ -575,21 +661,21 @@ export class MenuFeederCamera {
   /** Sets up perch slots around the cozy bowl rim and cedar birdhouse perches */
   private setupPerchSlots() {
     this.slots = [
-      // Slot 0: Left Rim of the bowl, facing right into seeds
+      // Slot 0: Back-Left Rim of the bowl, facing forward-right into seeds & camera
       {
-        pos: new THREE.Vector3(-1.76, -0.44, 0.28),
+        pos: new THREE.Vector3(-1.44, -0.44, -0.62),
         dir: 1,
-        yaw: -0.24,
+        yaw: -0.42,
         pitchOffset: 0,
         scale: 0.44,
         occupied: false,
         name: 'Left Rim',
       },
-      // Slot 1: Right Rim of the bowl, facing left into seeds
+      // Slot 1: Back-Right Rim of the bowl, facing forward-left into seeds & camera
       {
-        pos: new THREE.Vector3(1.76, -0.44, 0.28),
+        pos: new THREE.Vector3(1.44, -0.44, -0.62),
         dir: -1,
-        yaw: -Math.PI + 0.24,
+        yaw: -Math.PI + 0.42,
         pitchOffset: 0,
         scale: 0.44,
         occupied: false,
@@ -597,9 +683,9 @@ export class MenuFeederCamera {
       },
       // Slot 2: Left-Front Rim
       {
-        pos: new THREE.Vector3(-1.26, -0.44, 1.12),
+        pos: new THREE.Vector3(-1.38, -0.44, 0.78),
         dir: 1,
-        yaw: -0.65,
+        yaw: -0.55,
         pitchOffset: 0,
         scale: 0.44,
         occupied: false,
@@ -607,9 +693,9 @@ export class MenuFeederCamera {
       },
       // Slot 3: Right-Front Rim
       {
-        pos: new THREE.Vector3(1.26, -0.44, 1.12),
+        pos: new THREE.Vector3(1.38, -0.44, 0.78),
         dir: -1,
-        yaw: -Math.PI + 0.65,
+        yaw: -Math.PI + 0.55,
         pitchOffset: 0,
         scale: 0.44,
         occupied: false,
@@ -698,8 +784,13 @@ export class MenuFeederCamera {
 
     this.container.add([borderGfx, hud]);
 
-    // Top-Left: Blinking 🔴 REC
-    this.recDot = this.scene.add.circle(x1 + 32, y1 + 28, 5, 0xef4444);
+    // Top-Left Pill: Blinking 🔴 LIVE + World + Timestamp
+    const leftPill = this.scene.add.graphics();
+    leftPill.fillStyle(0x090d16, 0.58);
+    leftPill.fillRoundedRect(x1 + 20, y1 + 16, 224, 38, 10);
+    this.container.add(leftPill);
+
+    this.recDot = this.scene.add.circle(x1 + 33, y1 + 28, 4.5, 0xef4444);
     this.scene.tweens.add({
       targets: this.recDot,
       alpha: 0.25,
@@ -708,27 +799,46 @@ export class MenuFeederCamera {
       repeat: -1,
     });
 
-    const recText = this.scene.add.text(x1 + 45, y1 + 28, 'REC • CAM 01 [BACKYARD SANCTUARY]', {
+    const worldDef = WORLDS[Math.min(WORLDS.length - 1, Math.max(0, this.unlockedWorldId - 1))];
+    const worldLabel = (worldDef?.name || 'SUNNY MEADOW').toUpperCase();
+
+    const recText = this.scene.add.text(x1 + 45, y1 + 28, `LIVE • ${worldLabel}`, {
       fontFamily: FONT,
       fontSize: '12px',
       fontStyle: 'bold',
       color: '#ffffff',
-      stroke: '#0f172a',
-      strokeThickness: 3,
     }).setOrigin(0, 0.5);
 
-    // Top-Right: Species Identification Telemetry
-    this.statusLabel = this.scene.add.text(x2 - 25, y1 + 28, 'SCANNING FOR BIRDS...', {
+    this.clockLabel = this.scene.add.text(x1 + 45, y1 + 43, this.formatClockStr(), {
+      fontFamily: FONT,
+      fontSize: '10px',
+      fontStyle: 'bold',
+      color: '#cbd5e1',
+    }).setOrigin(0, 0.5);
+
+    // Top-Right Pill: AI Species Detection Telemetry
+    const rightPill = this.scene.add.graphics();
+    rightPill.fillStyle(0x090d16, 0.58);
+    rightPill.fillRoundedRect(x2 - 244, y1 + 16, 224, 38, 10);
+    this.container.add(rightPill);
+
+    this.statusLabel = this.scene.add.text(x2 - 28, y1 + 28, 'SCANNING FOR BIRDS...', {
       fontFamily: FONT,
       fontSize: '12px',
       fontStyle: 'bold',
       color: '#fef08a',
-      stroke: '#0f172a',
-      strokeThickness: 3,
+    }).setOrigin(1, 0.5);
+
+    const unlockedCount = this.getUnlockedFeederSpecies().length;
+    const unlockBadge = this.scene.add.text(x2 - 28, y1 + 43, `WORLD ${this.unlockedWorldId} • ${unlockedCount}/${FEEDER_SPECIES.length} UNLOCKED`, {
+      fontFamily: FONT,
+      fontSize: '10px',
+      fontStyle: 'bold',
+      color: '#86efac',
     }).setOrigin(1, 0.5);
 
     // Bottom Telemetry Bar: Live physical seed count
-    this.seedCountLabel = this.scene.add.text(x1 + 25, y2 - 24, 'SEEDS: 85 • LIVE PHYSICS BOWL', {
+    this.seedCountLabel = this.scene.add.text(x1 + 25, y2 - 24, 'SEEDS: 85 • CLICK TO POUR 🌻', {
       fontFamily: FONT,
       fontSize: '11px',
       fontStyle: 'bold',
@@ -737,16 +847,7 @@ export class MenuFeederCamera {
       strokeThickness: 2.5,
     }).setOrigin(0, 0.5);
 
-    const refillHint = this.scene.add.text(x2 - 25, y2 - 24, '[Click Anywhere to Pour Seeds 🌻]', {
-      fontFamily: FONT,
-      fontSize: '11px',
-      fontStyle: 'bold',
-      color: '#fdba74',
-      stroke: '#0f172a',
-      strokeThickness: 2.5,
-    }).setOrigin(1, 0.5);
-
-    this.container.add([this.recDot, recText, this.statusLabel, this.seedCountLabel, refillHint]);
+    this.container.add([this.recDot, recText, this.clockLabel, this.statusLabel, unlockBadge, this.seedCountLabel]);
 
     // Full interactive viewport click area: Player can pour seeds anywhere!
     this.interactiveZone = this.scene.add.zone(this.camCenterX, this.camCenterY, this.camW, this.camH)
@@ -757,12 +858,120 @@ export class MenuFeederCamera {
     });
 
     this.container.add(this.interactiveZone);
+
+    // Bottom-Right Compact Action Buttons: [ 🔍 ZOOM ] and [ 📸 SNAP ]
+    const zoomBtn = this.scene.add.container(x2 - 122, y2 - 25);
+    const zBg = this.scene.add.graphics();
+    zBg.fillStyle(0x0f172a, 0.72);
+    zBg.fillRoundedRect(-44, -13, 88, 26, 13);
+    zBg.lineStyle(1.5, 0x38bdf8, 0.9);
+    zBg.strokeRoundedRect(-44, -13, 88, 26, 13);
+    this.zoomLabel = this.scene.add.text(0, 0, '🔍 ZOOM', {
+      fontFamily: FONT,
+      fontSize: '10px',
+      fontStyle: 'bold',
+      color: '#e0f2fe',
+    }).setOrigin(0.5);
+    zoomBtn.add([zBg, this.zoomLabel]);
+    zoomBtn.setSize(88, 26).setInteractive({ useHandCursor: true });
+    zoomBtn.on('pointerdown', (ptr: Phaser.Input.Pointer) => {
+      ptr.event?.stopPropagation?.();
+      this.isZoomedIn = !this.isZoomedIn;
+      this.zoomLabel.setText(this.isZoomedIn ? '🔭 WIDE' : '🔍 ZOOM');
+    });
+
+    const snapBtn = this.scene.add.container(x2 - 48, y2 - 25);
+    const sBg = this.scene.add.graphics();
+    sBg.fillStyle(0x0f172a, 0.72);
+    sBg.fillRoundedRect(-26, -13, 52, 26, 13);
+    sBg.lineStyle(1.5, 0xfde047, 0.9);
+    sBg.strokeRoundedRect(-26, -13, 52, 26, 13);
+    const sTxt = this.scene.add.text(0, 0, '📸', {
+      fontSize: '13px',
+    }).setOrigin(0.5);
+    snapBtn.add([sBg, sTxt]);
+    snapBtn.setSize(52, 26).setInteractive({ useHandCursor: true });
+    snapBtn.on('pointerdown', (ptr: Phaser.Input.Pointer) => {
+      ptr.event?.stopPropagation?.();
+      this.captureSnapshot();
+    });
+
+    this.container.add([zoomBtn, snapBtn]);
+  }
+
+  private formatClockStr(): string {
+    const now = new Date();
+    const mon = now.toLocaleString('en-US', { month: 'short' }).toUpperCase();
+    const day = String(now.getDate()).padStart(2, '0');
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    return `${mon} ${day} • ${hh}:${mm}:${ss}`;
+  }
+
+  private captureSnapshot() {
+    if (this.isDestroyed) return;
+    const flash = this.scene.add.rectangle(this.camCenterX, this.camCenterY, this.camW, this.camH, 0xffffff, 0.85);
+    this.container.add(flash);
+    this.scene.tweens.add({
+      targets: flash,
+      alpha: 0,
+      duration: 280,
+      ease: 'Quad.easeOut',
+      onComplete: () => flash.destroy(),
+    });
+
+    try {
+      const renderer = getSharedRenderer();
+      if (renderer) {
+        renderer.render(this.threeScene, this.camera);
+        const url = renderer.domElement.toDataURL('image/png');
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `aviary-birdcam-${Date.now()}.png`;
+        a.click();
+      }
+    } catch {
+      /* ignore download blocks */
+    }
+
+    const toast = this.scene.add.text(this.camCenterX, this.camCenterY - this.camH / 2 + 72, '📸 SNAPSHOT CAPTURED!', {
+      fontFamily: FONT,
+      fontSize: '13px',
+      fontStyle: 'bold',
+      color: '#ffffff',
+      stroke: '#0f172a',
+      strokeThickness: 3,
+    }).setOrigin(0.5);
+    this.container.add(toast);
+    this.scene.tweens.add({
+      targets: toast,
+      y: toast.y - 24,
+      alpha: 0,
+      duration: 1000,
+      ease: 'Quad.easeOut',
+      onComplete: () => toast.destroy(),
+    });
   }
 
   private updateSeedCounter() {
     if (!this.seedCountLabel || this.isDestroyed) return;
     const activeCount = this.physicalSeeds.filter((s) => !s.isEaten).length;
-    this.seedCountLabel.setText(`SEEDS: ${activeCount} • LIVE PHYSICS BOWL`);
+    this.seedCountLabel.setText(`SEEDS: ${activeCount} • CLICK TO POUR 🌻`);
+  }
+
+  /** Returns only the bird species unlocked at the player's current World (plus any owned in My Aviary) */
+  public getUnlockedFeederSpecies(): BirdSpeciesOption[] {
+    const save = loadSave();
+    const ownedKeys = new Set((save.sandbox?.birds ?? []).map((b) => b.species));
+    return FEEDER_SPECIES.filter((sp) => {
+      if (ownedKeys.has(sp.key)) return true;
+      if (this.unlockedWorldId > sp.minWorld) return true;
+      if (this.unlockedWorldId === sp.minWorld) {
+        return !sp.minStage || this.unlockedStageNum >= sp.minStage;
+      }
+      return false;
+    });
   }
 
   /** Converts 3D world position to Phaser 2D screen coordinates within the camera viewport */
@@ -773,15 +982,34 @@ export class MenuFeederCamera {
     return { x, y };
   }
 
-  /** Player pours fresh physical 3D seeds raining down directly into the center of the bowl */
-  public addSeeds(count = 10, _screenX?: number, _screenY?: number) {
+  /** Player pours fresh physical 3D seeds raining down toward the clicked spot in the bowl */
+  public addSeeds(count = 10, screenX?: number, screenY?: number) {
     if (this.isDestroyed) return;
 
     playFoodDropSound(1);
 
-    // Always pour right in the middle directly into the center of the bowl!
-    const spawnCenterX = this.bowlCenter.x;
-    const spawnCenterZ = this.bowlCenter.z;
+    let spawnCenterX = this.bowlCenter.x;
+    let spawnCenterZ = this.bowlCenter.z;
+    if (screenX !== undefined && screenY !== undefined) {
+      const ndcX = ((screenX - this.camCenterX) / (this.camW / 2));
+      const ndcY = -((screenY - this.camCenterY) / (this.camH / 2));
+      this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+      const bowlPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -this.bowlCenter.y);
+      const hitPt = new THREE.Vector3();
+      if (this.raycaster.ray.intersectPlane(bowlPlane, hitPt)) {
+        const dx = hitPt.x - this.bowlCenter.x;
+        const dz = hitPt.z - this.bowlCenter.z;
+        const r = Math.hypot(dx, dz);
+        const maxR = 1.25;
+        if (r > maxR) {
+          spawnCenterX = this.bowlCenter.x + (dx / r) * maxR;
+          spawnCenterZ = this.bowlCenter.z + (dz / r) * maxR;
+        } else {
+          spawnCenterX = hitPt.x;
+          spawnCenterZ = hitPt.z;
+        }
+      }
+    }
 
     const toastPos = this.worldToScreen(new THREE.Vector3(spawnCenterX, 1.35, spawnCenterZ));
 
@@ -846,12 +1074,15 @@ export class MenuFeederCamera {
       case 'canary':
       case 'mama':
         return 0.78;
-      case 'nightingale':
-        return 0.84;
+      case 'tree_creeper':
+        return 0.80;
+      case 'forest_falcon':
+      case 'piranha_finch':
+        return 0.96;
+      case 'phoenix':
+        return 1.06;
       case 'owl':
         return 1.08;
-      case 'crow':
-        return 1.22;
       case 'toucan':
         return 1.32;
       default:
@@ -859,12 +1090,15 @@ export class MenuFeederCamera {
     }
   }
 
-  /** Spawns initial visitors: 2 friends already perched & feeding together at the bowl */
+  /** Spawns initial visitors: 2 unlocked friends already perched & feeding together at the bowl */
   private spawnInitialVisitors() {
-    // 1. Meadow Sparrow on Left Rim
+    const unlocked = this.getUnlockedFeederSpecies();
+    const opt0 = unlocked[0] ?? FEEDER_SPECIES[0];
+    const opt1 = unlocked.length > 1 ? unlocked[1] : opt0;
+
+    // 1. First unlocked friend on Left Rim
     const slot0 = this.slots[0];
     slot0.occupied = true;
-    const opt0 = FEEDER_SPECIES[0];
     const model0 = new Songbird3D({ props: false, species: opt0.key, stage: 2 });
     this.threeScene.add(model0.group);
     model0.group.position.copy(slot0.pos);
@@ -916,20 +1150,20 @@ export class MenuFeederCamera {
     v0.hitZone = hitZone0;
     this.visitors.push(v0);
 
-    // 2. Yellow Canary Friend perched directly across on Right Rim
+    // 2. Second unlocked friend perched directly across on Right Rim
     const slot1 = this.slots[1];
     slot1.occupied = true;
-    const opt1 = FEEDER_SPECIES[1];
-    const model1 = new Songbird3D({ props: false, species: opt1.key, stage: 2 });
+    const stage1 = unlocked.length === 1 ? 1 : 2;
+    const model1 = new Songbird3D({ props: false, species: opt1.key, stage: stage1 });
     this.threeScene.add(model1.group);
     model1.group.position.copy(slot1.pos);
-    model1.group.scale.setScalar(slot1.scale * this.getSpeciesScale(opt1.key));
+    model1.group.scale.setScalar(slot1.scale * this.getSpeciesScale(opt1.key) * (stage1 === 1 ? 0.9 : 1));
 
     const v1: FeederVisitor = {
       model: model1,
       speciesKey: opt1.key,
       speciesName: opt1.name,
-      stage: 2,
+      stage: stage1,
       slot: slot1,
       state: 'perched',
       timer: 0.6,
@@ -974,19 +1208,22 @@ export class MenuFeederCamera {
     this.updateStatusText();
   }
 
-  /** Spawns a flock of authentic 3D birds arriving from all directions */
+  /** Spawns a flock of unlocked 3D birds arriving from all directions */
   private spawnVisitorFlock() {
     const activeCount = this.visitors.filter((v) => v.state !== 'flying_out').length;
     if (activeCount >= 4) return;
     const freeSlots = this.slots.filter((s) => !s.occupied);
     if (freeSlots.length === 0) return;
 
+    const unlocked = this.getUnlockedFeederSpecies();
+    if (unlocked.length === 0) return;
+
     const r = Math.random();
     let groupSize = r < 0.5 ? 1 : 2;
     groupSize = Math.min(groupSize, freeSlots.length, 4 - activeCount);
 
     const isMatching = Math.random() < 0.6;
-    const baseOpt = FEEDER_SPECIES[Math.floor(Math.random() * FEEDER_SPECIES.length)];
+    const baseOpt = unlocked[Math.floor(Math.random() * unlocked.length)];
 
     for (let i = 0; i < groupSize; i++) {
       const slot = freeSlots[i];
@@ -994,7 +1231,7 @@ export class MenuFeederCamera {
 
       const opt = isMatching
         ? baseOpt
-        : FEEDER_SPECIES[Math.floor(Math.random() * FEEDER_SPECIES.length)];
+        : unlocked[Math.floor(Math.random() * unlocked.length)];
 
       const stage = Math.random() < 0.15 ? 0 : Math.random() < 0.45 ? 1 : 2;
 
@@ -1182,6 +1419,34 @@ export class MenuFeederCamera {
   /** Main update loop called every frame */
   public update(dt: number) {
     if (this.isDestroyed) return;
+    this.camTime += dt;
+
+    // 0. Living camera micro-sway, smooth zoom lerp, hanging bell sway, and drifting pollen
+    const targetZoom = this.isZoomedIn ? 1 : 0;
+    this.camZoomLerp += (targetZoom - this.camZoomLerp) * Math.min(1, dt * 6.5);
+    const swayX = Math.sin(this.camTime * 0.42) * 0.05;
+    const swayY = Math.cos(this.camTime * 0.31) * 0.025;
+    this.camera.position.set(
+      swayX * (1 - this.camZoomLerp * 0.5),
+      0.86 - this.camZoomLerp * 0.34 + swayY,
+      3.45 - this.camZoomLerp * 0.95
+    );
+    this.camera.lookAt(0, -0.22 - this.camZoomLerp * 0.12, -0.15 + this.camZoomLerp * 0.10);
+
+    if (this.hangingBell) {
+      this.hangingBell.rotation.z = Math.sin(this.camTime * 1.4) * 0.06;
+      this.hangingBell.rotation.x = Math.cos(this.camTime * 1.1) * 0.03;
+    }
+    for (const m of this.pollenMotes) {
+      m.mesh.position.x = m.basePos.x + Math.sin(this.camTime * m.speed + m.phase) * 0.22;
+      m.mesh.position.y = m.basePos.y + Math.cos(this.camTime * m.speed * 0.8 + m.phase) * 0.14;
+    }
+
+    const clockStr = this.formatClockStr();
+    if (clockStr !== this.lastClockStr) {
+      this.lastClockStr = clockStr;
+      this.clockLabel?.setText(clockStr);
+    }
 
     // 1. Spawner Timer for flock visitors
     this.spawnTimer -= dt;
