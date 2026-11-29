@@ -365,8 +365,8 @@ const BODY_SPINE = [
 const BODY_R = [0.02, 0.2, 0.5, 0.8, 0.95, 1.0, 0.96, 0.84, 0.6];
 function buildBodyGeometry(p, toucan = false) {
     return cachedGeo(`body_${p.back}_${p.belly}_${p.wing}_${toucan}`, () => {
-        const N = 28;
-        const M = 20;
+        const N = 20;
+        const M = 16;
         const spine = new THREE.CatmullRomCurve3(BODY_SPINE);
         const pos = [];
         const col = [];
@@ -436,7 +436,7 @@ function headShape(x, y, z, out = new THREE.Vector3()) {
 }
 function buildHeadGeometry(p, toucan = false) {
     return cachedGeo(`head_${p.back}_${p.crown}_${p.belly}_${p.cheek}_${toucan}`, () => {
-        const g = new THREE.SphereGeometry(1, 24, 18);
+        const g = new THREE.SphereGeometry(1, 18, 14);
         const pos = g.getAttribute('position');
         const cBack = C(p.back);
         const cCrown = C(p.crown);
@@ -488,13 +488,13 @@ function buildHeadGeometry(p, toucan = false) {
 function buildBeakGeometry(len, base, p, upper, hooked = false) {
     return cachedGeo(`beak_${len.toFixed(2)}_${base.toFixed(2)}_${p.beak}_${p.beakTip}_${upper}_${hooked}`, () => {
         const pts = [];
-        const S = 20;
+        const S = 12;
         for (let i = 0; i <= S; i++) {
             const t = i / S;
             const r = base * Math.pow(Math.max(0, 1 - Math.pow(t, 1.7)), 0.62) + 0.004;
             pts.push(new THREE.Vector2(r, t * len));
         }
-        const g = new THREE.LatheGeometry(pts, 32);
+        const g = new THREE.LatheGeometry(pts, 18);
         g.rotateZ(-Math.PI / 2);
         const pos = g.getAttribute('position');
         for (let i = 0; i < pos.count; i++) {
@@ -1137,12 +1137,9 @@ function featherGeometry(len, w, c0, c1, bend = 0.1) {
         s.bezierCurveTo(-len * 0.15, w * 1.0, -len * 0.6, w * 0.95, -len, w * 0.05);
         s.bezierCurveTo(-len * 0.62, -w * 0.8, -len * 0.18, -w * 1.0, 0, 0);
         const g = new THREE.ExtrudeGeometry(s, {
-            depth: 0.018,
-            bevelEnabled: true,
-            bevelThickness: 0.012,
-            bevelSize: 0.014,
-            bevelSegments: 2,
-            curveSegments: 12,
+            depth: 0.022,
+            bevelEnabled: false,
+            curveSegments: 5,
         });
         const pos = g.getAttribute('position');
         for (let i = 0; i < pos.count; i++) {
@@ -1178,12 +1175,9 @@ function wingFeatherGeometry(len, w, c0, c1, camber = 0.06, asym = 0.24) {
         // trailing vane (-Z after rotation)
         s.bezierCurveTo(-len * 0.68, -wTrail * 1.08, -len * 0.06, -wTrail * 1.15, len * 0.05, 0);
         const g = new THREE.ExtrudeGeometry(s, {
-            depth: 0.018,
-            bevelEnabled: true,
-            bevelThickness: 0.011,
-            bevelSize: 0.014,
-            bevelSegments: 2,
-            curveSegments: 14,
+            depth: 0.022,
+            bevelEnabled: false,
+            curveSegments: 5,
         });
         // Rotate +90° around X so shape Y becomes +Z (vane width) and extrude Z becomes -Y/+Y (thickness)
         g.rotateX(Math.PI / 2);
@@ -1219,7 +1213,7 @@ function wingFeatherGeometry(len, w, c0, c1, camber = 0.06, asym = 0.24) {
 /** Sculpted 3D shoulder & leading-edge covert cushion in warm wing plumage colors. */
 function buildWingCapGeometry(p) {
     return cachedGeo(`wcap_${p.wing}_${p.belly}`, () => {
-        const g = new THREE.SphereGeometry(1, 28, 20);
+        const g = new THREE.SphereGeometry(1, 16, 12);
         const pos = g.getAttribute('position');
         for (let i = 0; i < pos.count; i++) {
             let x = pos.getX(i);
@@ -1360,12 +1354,9 @@ function falconWingFeatherGeometry(len, w, c0, c1, camber = 0.05, isPrimary = fa
         // Tapered trailing vane meeting at the sharp point
         s.bezierCurveTo(-len * 0.58, -wTrail * (isPrimary ? 0.62 : 0.95), -len * 0.08, -wTrail * 1.18, len * 0.06, 0);
         const g = new THREE.ExtrudeGeometry(s, {
-            depth: 0.016,
-            bevelEnabled: true,
-            bevelThickness: 0.009,
-            bevelSize: 0.011,
-            bevelSegments: 2,
-            curveSegments: 16,
+            depth: 0.02,
+            bevelEnabled: false,
+            curveSegments: 5,
         });
         g.rotateX(Math.PI / 2);
         const pos = g.getAttribute('position');
@@ -3328,7 +3319,10 @@ export class Songbird3D {
             this._lastVisualKey = key;
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.roughness = entry.origRoughness;
@@ -3352,7 +3346,10 @@ export class Songbird3D {
             const etherealGlow = new THREE.Color(0x38bdf8);
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = true;
+                if (!mat.transparent) {
+                    mat.transparent = true;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = pulse;
                 mat.depthWrite = false;
                 mat.roughness = 0.08;
@@ -3387,7 +3384,10 @@ export class Songbird3D {
             const amberGlow = new THREE.Color(0xd97706);
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.metalness = 0.88;
@@ -3404,7 +3404,10 @@ export class Songbird3D {
             const glow = new THREE.Color(0x0369a1);
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.metalness = 0.80;
@@ -3421,7 +3424,10 @@ export class Songbird3D {
             const glow = new THREE.Color(0x15803d);
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.metalness = 0.75;
@@ -3438,7 +3444,10 @@ export class Songbird3D {
             const glow = new THREE.Color(0x9f1239);
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.metalness = 0.78;
@@ -3455,7 +3464,10 @@ export class Songbird3D {
             const glow = new THREE.Color(0x6b21a8);
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.metalness = 0.75;
@@ -3469,7 +3481,10 @@ export class Songbird3D {
         } else if (variant === 'inverted') {
             for (const entry of this.birdMaterials) {
                 const mat = entry.mat;
-                mat.transparent = false;
+                if (mat.transparent) {
+                    mat.transparent = false;
+                    mat.needsUpdate = true;
+                }
                 mat.opacity = 1.0;
                 mat.depthWrite = true;
                 mat.roughness = 0.3;
@@ -4349,4 +4364,136 @@ export function renderTurntable(model, frames = 24, size = 256) {
     }
     renderer.dispose();
     return out;
+}
+
+/**
+ * Universal 3D color-variant / mutation shader helper for non-Songbird3D 3D rigs
+ * (HornedFrog3D, Mantis3D, Chameleon3D, TreeMonitor3D, etc.) so Translucent, Rainbow,
+ * Golden, Sapphire, Emerald, Ruby, Amethyst, and Inverted look identical across all creatures!
+ */
+export function apply3DColorVariant(group, variant, time = 0) {
+    if (!group) return;
+    const v = variant || 'normal';
+    let entries = group.userData.__variantMats;
+    if (!entries) {
+        entries = [];
+        const clonedMap = new Map();
+        group.traverse((obj) => {
+            if (!obj.isMesh || !obj.material) return;
+            const origMat = obj.material;
+            // Skip pure specular white eye glints (MeshBasicMaterial)
+            if (origMat.isMeshBasicMaterial) return;
+            if (!obj.userData.__origMat) obj.userData.__origMat = origMat;
+            let cMat = clonedMap.get(origMat);
+            if (!cMat) {
+                cMat = origMat.clone();
+                clonedMap.set(origMat, cMat);
+                entries.push({
+                    mat: cMat,
+                    origColor: cMat.color ? cMat.color.clone() : new THREE.Color(0xffffff),
+                    origEmissive: cMat.emissive ? cMat.emissive.clone() : new THREE.Color(0x000000),
+                    origEmissiveIntensity: cMat.emissiveIntensity ?? 0,
+                    origRoughness: cMat.roughness ?? 0.5,
+                    origMetalness: cMat.metalness ?? 0,
+                    origTransparent: !!cMat.transparent,
+                    origOpacity: cMat.opacity ?? 1,
+                });
+            }
+            obj.userData.__variantMat = cMat;
+            obj.material = cMat;
+        });
+        group.userData.__variantMats = entries;
+    }
+
+    if (v === 'normal' && group.userData.__lastVariant === 'normal') return;
+    const prevVariant = group.userData.__lastVariant;
+    group.userData.__lastVariant = v;
+
+    if (v === 'normal') {
+        group.traverse((obj) => {
+            if (obj.isMesh && obj.userData.__origMat) {
+                obj.material = obj.userData.__origMat;
+            }
+        });
+        return;
+    }
+    if (prevVariant === 'normal') {
+        group.traverse((obj) => {
+            if (obj.isMesh && obj.userData.__variantMat) {
+                obj.material = obj.userData.__variantMat;
+            }
+        });
+    }
+
+    const setTransparency = (mat, wantTrans, opacity) => {
+        if (mat.transparent !== wantTrans) {
+            mat.transparent = wantTrans;
+            mat.needsUpdate = true;
+        }
+        mat.opacity = opacity;
+        mat.depthWrite = !wantTrans;
+    };
+
+    if (v === 'translucent') {
+        const pulse = 0.44 + Math.sin(time * 3.5) * 0.10;
+        const etherealBlue = new THREE.Color(0x93c5fd);
+        const etherealGlow = new THREE.Color(0x38bdf8);
+        for (const e of entries) {
+            setTransparency(e.mat, true, pulse);
+            e.mat.roughness = 0.08;
+            e.mat.metalness = 0.22;
+            if (e.mat.color) e.mat.color.copy(e.origColor).lerp(etherealBlue, 0.65);
+            if (e.mat.emissive) {
+                e.mat.emissive.copy(etherealGlow);
+                e.mat.emissiveIntensity = 0.40;
+            }
+        }
+    } else if (v === 'rainbow') {
+        for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            const hue = (time * 0.22 + i * 0.06) % 1.0;
+            const col = new THREE.Color().setHSL(hue, 0.90, 0.56);
+            setTransparency(e.mat, false, 1.0);
+            e.mat.roughness = 0.30;
+            e.mat.metalness = 0.28;
+            if (e.mat.color) e.mat.color.copy(col);
+            if (e.mat.emissive) {
+                e.mat.emissive.copy(col).multiplyScalar(0.3);
+                e.mat.emissiveIntensity = 0.32;
+            }
+        }
+    } else if (v === 'inverted') {
+        for (const e of entries) {
+            setTransparency(e.mat, false, 1.0);
+            e.mat.roughness = 0.30;
+            e.mat.metalness = 0.35;
+            if (e.mat.color) e.mat.color.setRGB(1 - e.origColor.r, 1 - e.origColor.g, 1 - e.origColor.b);
+            if (e.mat.emissive && e.mat.color) {
+                e.mat.emissive.copy(e.mat.color);
+                e.mat.emissiveIntensity = 0.32;
+            }
+        }
+    } else {
+        const presets = {
+            golden: [0xffd700, 0xd97706, 0.88, 0.22, 0.24],
+            sapphire: [0x0284c7, 0x0369a1, 0.80, 0.18, 0.30],
+            emerald: [0x16a34a, 0x15803d, 0.75, 0.20, 0.26],
+            ruby: [0xe11d48, 0x9f1239, 0.78, 0.18, 0.28],
+            amethyst: [0x9333ea, 0x6b21a8, 0.75, 0.22, 0.28],
+        };
+        const p = presets[v];
+        if (!p) return;
+        const mainCol = new THREE.Color(p[0]);
+        const glowCol = new THREE.Color(p[1]);
+        for (const e of entries) {
+            setTransparency(e.mat, false, 1.0);
+            e.mat.metalness = p[2];
+            e.mat.roughness = p[3];
+            if (e.mat.color) e.mat.color.copy(mainCol);
+            if (e.mat.emissive) {
+                e.mat.emissive.copy(glowCol);
+                e.mat.emissiveIntensity = p[4];
+            }
+        }
+    }
 }

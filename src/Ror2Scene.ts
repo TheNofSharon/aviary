@@ -123,10 +123,9 @@ export function mountRor2Roguelike(onExit: () => void) {
 
   // Three.js Renderer
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setPixelRatio(1);
   renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.enabled = false;
   const canvas = renderer.domElement;
   canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;outline:none;';
   root.appendChild(canvas);
@@ -139,8 +138,7 @@ export function mountRor2Roguelike(onExit: () => void) {
   scene.add(hemiLight);
   const dirLight = new THREE.DirectionalLight(0xfffbeb, 1.55);
   dirLight.position.set(35, 58, 28);
-  dirLight.castShadow = true;
-  dirLight.shadow.mapSize.set(1024, 1024);
+  dirLight.castShadow = false;
   scene.add(dirLight);
 
   // World Group
@@ -193,6 +191,9 @@ export function mountRor2Roguelike(onExit: () => void) {
   let camPitch = 0.22;
   const camDist = 9.2;
   let dragging = false;
+  let rightMoved = false;
+  let rightDownX = 0;
+  let rightDownY = 0;
   let lastMouseX = 0;
   let lastMouseY = 0;
   let mouseDownLeft = false;
@@ -204,6 +205,7 @@ export function mountRor2Roguelike(onExit: () => void) {
   const chests: Ror2Chest[] = [];
   const pickups: Ror2Pickup[] = [];
   const jumpPads: Ror2JumpPad[] = [];
+  const obstacles: { x: number; z: number; r: number }[] = [];
   const vfxList: Ror2Vfx[] = [];
   const floatingDmgs: FloatingDmg[] = [];
   const teleporterPos = new THREE.Vector3(0, 0, -34);
@@ -241,8 +243,10 @@ export function mountRor2Roguelike(onExit: () => void) {
       // Bear3D faces +X by default; rotate +PI/2 so it faces -Z (away from camera)
       bear.group.rotation.y = Math.PI * 0.5;
       group.add(bear.group);
-      itemMountHead.position.set(0, 1.55, -0.55);
-      itemMountBody.position.set(0, 1.05, 0.15);
+      itemMountHead.position.set(0, 1.55, -0.58);
+      itemMountHead.scale.setScalar(1.35);
+      itemMountBody.position.set(0, 1.15, 0.05);
+      itemMountBody.scale.setScalar(1.45);
       group.add(itemMountHead, itemMountBody);
       return {
         id,
@@ -266,12 +270,12 @@ export function mountRor2Roguelike(onExit: () => void) {
     }
 
     if (id === 'cat') {
-      const cat = new ProwlingCat3D();
+      const cat = new ProwlingCat3D({ props: false });
       cat.group.scale.setScalar(1.5);
       cat.group.rotation.y = Math.PI * 0.5;
       group.add(cat.group);
-      itemMountHead.position.set(0, 1.05, -0.55);
-      itemMountBody.position.set(0, 0.72, 0.1);
+      itemMountHead.position.set(0, 1.08, -0.58);
+      itemMountBody.position.set(0, 0.82, 0.05);
       group.add(itemMountHead, itemMountBody);
       return {
         id,
@@ -327,7 +331,9 @@ export function mountRor2Roguelike(onExit: () => void) {
     hum.group.position.y = 1.1;
     group.add(hum.group);
     itemMountHead.position.set(0, 1.45, -0.32);
-    itemMountBody.position.set(0, 1.1, 0.12);
+    itemMountHead.scale.setScalar(0.8);
+    itemMountBody.position.set(0, 1.15, 0.08);
+    itemMountBody.scale.setScalar(0.8);
     group.add(itemMountHead, itemMountBody);
     return {
       id,
@@ -447,9 +453,9 @@ export function mountRor2Roguelike(onExit: () => void) {
   hud.appendChild(exitBtn);
 
   const controlsHint = document.createElement('div');
-  controlsHint.textContent = 'WASD Move • Space Jump • Mouse Look (Click or Right-Drag) • M1 / M2(Q) / Shift / R Abilities • E Interact';
+  controlsHint.textContent = 'WASD Move • Space Jump • Right-Drag Look • M1 / Q(M2) / Shift / R • E Interact';
   controlsHint.style.cssText =
-    'position:absolute;bottom:4px;left:16px;font-size:11px;color:#94a3b8;opacity:0.8;';
+    'position:absolute;bottom:14px;left:14px;max-width:330px;line-height:1.35;font-size:11px;color:#f1f5f9;background:rgba(15,23,42,0.86);border:1px solid rgba(148,163,184,0.35);padding:5px 10px;border-radius:7px;';
   hud.appendChild(controlsHint);
 
   // ==================== SURVIVOR SELECT SCREEN ====================
@@ -555,6 +561,7 @@ export function mountRor2Roguelike(onExit: () => void) {
     chests.length = 0;
     pickups.length = 0;
     jumpPads.length = 0;
+    obstacles.length = 0;
     vfxList.length = 0;
     orbitOrbs.length = 0;
     for (const fd of floatingDmgs) fd.el.remove();
@@ -627,31 +634,34 @@ export function mountRor2Roguelike(onExit: () => void) {
     const leafMat = new THREE.MeshStandardMaterial({ color: biome.treeColor, roughness: 0.85 });
     const rockMat = new THREE.MeshStandardMaterial({ color: biome.rockColor, roughness: 0.85 });
 
-    for (let i = 0; i < 36; i++) {
+    for (let i = 0; i < 34; i++) {
       const tx = (Math.random() - 0.5) * 140;
       const tz = (Math.random() - 0.5) * 140;
-      if (Math.hypot(tx, tz) < 12) continue;
+      if (Math.hypot(tx, tz) < 15) continue;
       const ty = getTerrainHeight(tx, tz);
       const tree = new THREE.Group();
-      const sc = 0.85 + Math.random() * 0.9;
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.35 * sc, 0.5 * sc, 3.5 * sc, 7), trunkMat);
-      trunk.position.y = 1.7 * sc;
-      const crown = new THREE.Mesh(new THREE.ConeGeometry(2.2 * sc, 4.8 * sc, 8), leafMat);
-      crown.position.y = 5.2 * sc;
+      const sc = 0.85 + Math.random() * 0.85;
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.35 * sc, 0.5 * sc, 4.8 * sc, 7), trunkMat);
+      trunk.position.y = 2.4 * sc;
+      const crown = new THREE.Mesh(new THREE.ConeGeometry(2.1 * sc, 4.6 * sc, 8), leafMat);
+      crown.position.y = 6.8 * sc;
       tree.add(trunk, crown);
       tree.position.set(tx, ty, tz);
       worldGroup.add(tree);
+      obstacles.push({ x: tx, z: tz, r: 0.75 * sc + 0.55 });
     }
 
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 20; i++) {
       const rx = (Math.random() - 0.5) * 140;
       const rz = (Math.random() - 0.5) * 140;
-      if (Math.hypot(rx, rz) < 10) continue;
+      if (Math.hypot(rx, rz) < 15) continue;
       const ry = getTerrainHeight(rx, rz);
-      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(1.2 + Math.random() * 1.8, 0), rockMat);
-      rock.scale.set(1.2, 0.75, 1.0);
-      rock.position.set(rx, ry + 0.4, rz);
+      const rSize = 1.1 + Math.random() * 1.4;
+      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(rSize, 0), rockMat);
+      rock.scale.set(1.15, 0.72, 1.0);
+      rock.position.set(rx, ry + 0.35, rz);
       worldGroup.add(rock);
+      obstacles.push({ x: rx, z: rz, r: rSize * 1.1 + 0.45 });
     }
 
     // 3D Jump Pads
@@ -887,11 +897,11 @@ export function mountRor2Roguelike(onExit: () => void) {
       model = new AerialPredator3D(kind);
       model.group.scale.setScalar(isBoss ? 1.55 : 0.85);
       mesh.add(model.group);
-      const baseHp = kind === 'wyvern' ? 140 : kind === 'hawk' ? 80 : kind === 'crow' ? 55 : 42;
+      const baseHp = kind === 'wyvern' ? 140 : kind === 'hawk' ? 80 : kind === 'crow' ? 46 : 36;
       hpVal = Math.round(baseHp * (isBoss ? 4.5 : 1) * scaleMult);
-      speed = kind === 'bat' ? 9.5 : kind === 'wyvern' ? 7.2 : 8.2;
-      dmg = Math.round((kind === 'wyvern' ? 20 : 12) * scaleMult);
-      radius = isBoss ? 2.4 : 1.35;
+      speed = kind === 'bat' ? 8.8 : kind === 'wyvern' ? 7.2 : 7.8;
+      dmg = Math.round((kind === 'wyvern' ? 18 : stageNum === 1 ? 6 : 11) * scaleMult);
+      radius = isBoss ? 2.4 : 1.45;
       name = isBoss ? `APEX ${kind.toUpperCase()} WARDEN` : kind.toUpperCase();
     }
 
@@ -913,7 +923,7 @@ export function mountRor2Roguelike(onExit: () => void) {
       damage: dmg,
       speed,
       radius,
-      attackCd: 1.5 + Math.random(),
+      attackCd: 2.4 + Math.random() * 1.4,
       goldReward: isBoss ? 120 : 18 + stageNum * 4,
       xpReward: isBoss ? 150 : 25,
       bleedTimer: 0,
@@ -956,9 +966,11 @@ export function mountRor2Roguelike(onExit: () => void) {
   }
 
   function damageEnemy(e: Ror2Enemy, rawDmg: number, allowCrit = true, forceCrit = false) {
+    const crowbarStacks = getStack('crowbar');
+    const healthyMult = crowbarStacks > 0 && e.hp / e.maxHp > 0.7 ? 1 + 0.4 * crowbarStacks : 1;
     const critChance = 0.05 + getStack('crit_lens') * 0.15;
     const isCrit = forceCrit || (allowCrit && Math.random() < critChance);
-    const finalDmg = Math.round(rawDmg * (isCrit ? 2 : 1));
+    const finalDmg = Math.round(rawDmg * healthyMult * (isCrit ? 2 : 1));
     e.hp -= finalDmg;
     playPredatorHurtSound();
     spawnFloatingDamage(e.pos, finalDmg, isCrit);
@@ -1002,14 +1014,14 @@ export function mountRor2Roguelike(onExit: () => void) {
       showToast(`⬆️ LEVEL ${level}! Max HP +22`, '#4ade80');
     }
 
-    // Will-o'-the-Wisp explosion
-    const wisp = getStack('wisp');
+    // Ember Vial (gasoline_vial) fiery AoE explosion
+    const wisp = getStack('gasoline_vial');
     if (wisp > 0) {
-      const blastR = 6 + wisp * 2.5;
+      const blastR = 6.5 + wisp * 2.5;
       spawnRingVfx(e.pos, blastR, 0xfb923c, 0.35);
       for (const other of [...enemies]) {
         if (other.pos.distanceTo(e.pos) <= blastR) {
-          damageEnemy(other, 28 * wisp, false);
+          damageEnemy(other, 32 * wisp, false);
         }
       }
     }
@@ -1078,32 +1090,46 @@ export function mountRor2Roguelike(onExit: () => void) {
       playWeaponSound(1);
 
       if (survivor.id === 'bear') {
-        // Wide Melee Cleave
-        spawnSlashVfx(playerPos, camYaw, 0xfbbf24, 5.4);
+        // Wide Melee Cleave (also cleaves enemy projectiles & heals 4 HP per hit!)
+        spawnSlashVfx(playerPos, camYaw, 0xfbbf24, 5.8);
+        for (let pi = projectiles.length - 1; pi >= 0; pi--) {
+          if (!projectiles[pi].fromPlayer && projectiles[pi].pos.distanceTo(playerPos) < 6.4) {
+            worldGroup.remove(projectiles[pi].mesh);
+            projectiles.splice(pi, 1);
+          }
+        }
         for (const e of [...enemies]) {
           const toE = e.pos.clone().sub(playerPos);
           const dist = Math.hypot(toE.x, toE.z);
-          if (dist <= 5.8 + e.radius && Math.abs(toE.y) < 5.5) {
+          if (dist <= 6.4 + e.radius && Math.abs(toE.y) < 6.5) {
             const dot = toE.clone().setY(0).normalize().dot(forward);
-            if (dot > -0.15) {
-              damageEnemy(e, baseDmg * 1.15);
+            if (dot > -0.25) {
+              damageEnemy(e, baseDmg * 1.2);
               e.vel.addScaledVector(forward, 12);
+              hp = Math.min(maxHp, hp + 4);
             }
           }
         }
       } else if (survivor.id === 'cat') {
-        // Fast Twin Claw Flurry + Bleed
+        // Fast Twin Claw Flurry + Bleed (cleaves enemy projectiles & heals 3 HP per hit!)
         const isAmbush = ambushCritReady;
         ambushCritReady = false;
         stealthTimer = 0;
-        spawnSlashVfx(playerPos, camYaw, isAmbush ? 0xfde047 : 0x38bdf8, 4.6);
+        spawnSlashVfx(playerPos, camYaw, isAmbush ? 0xfde047 : 0x38bdf8, 5.0);
+        for (let pi = projectiles.length - 1; pi >= 0; pi--) {
+          if (!projectiles[pi].fromPlayer && projectiles[pi].pos.distanceTo(playerPos) < 5.6) {
+            worldGroup.remove(projectiles[pi].mesh);
+            projectiles.splice(pi, 1);
+          }
+        }
         for (const e of [...enemies]) {
           const toE = e.pos.clone().sub(playerPos);
           const dist = Math.hypot(toE.x, toE.z);
-          if (dist <= 5.0 + e.radius && Math.abs(toE.y) < 5.0) {
-            damageEnemy(e, baseDmg * (isAmbush ? 2.0 : 1.0), true, isAmbush);
+          if (dist <= 5.6 + e.radius && Math.abs(toE.y) < 6.2) {
+            damageEnemy(e, baseDmg * (isAmbush ? 2.0 : 1.05), true, isAmbush);
             e.bleedTimer = 3.5;
             e.bleedDps = Math.max(e.bleedDps, baseDmg * 0.45);
+            hp = Math.min(maxHp, hp + 3);
           }
         }
       } else if (survivor.id === 'kitsune') {
@@ -1309,15 +1335,16 @@ export function mountRor2Roguelike(onExit: () => void) {
   const onKeyDown = (e: KeyboardEvent) => {
     if (!running || gameOver) return;
     const k = e.key.toLowerCase();
+    if (k.startsWith('arrow') || k === ' ') e.preventDefault();
     keys.add(k);
     if (k === 'e') tryInteract();
     if (k === ' ' && jumpsLeft > 0) {
-      const featherBonus = getStack('hopoo_feather');
+      const featherBonus = getStack('wax_wing');
       if (onGround) {
         jumpsLeft = survivor.maxJumps + featherBonus;
       }
       if (jumpsLeft > 0) {
-        playerVel.y = 14.5;
+        playerVel.y = 14.5 + featherBonus * 1.2;
         onGround = false;
         jumpsLeft--;
       }
@@ -1329,7 +1356,7 @@ export function mountRor2Roguelike(onExit: () => void) {
   const onKeyUp = (e: KeyboardEvent) => keys.delete(e.key.toLowerCase());
   const onMouseDown = (e: MouseEvent) => {
     if (!running || gameOver) return;
-    if (e.target === canvas && document.pointerLockElement !== canvas) {
+    if (e.target === canvas && e.button === 0 && document.pointerLockElement !== canvas) {
       try {
         Promise.resolve(canvas.requestPointerLock?.()).catch(() => {});
       } catch {
@@ -1343,15 +1370,24 @@ export function mountRor2Roguelike(onExit: () => void) {
       mouseDownLeft = true;
       triggerAbility('m1');
     } else if (e.button === 2) {
-      triggerAbility('m2');
+      rightMoved = false;
+      rightDownX = e.clientX;
+      rightDownY = e.clientY;
     }
   };
   const onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) mouseDownLeft = false;
+    if (e.button === 2 && running && !gameOver && !rightMoved) {
+      // Quick right-click triggers M2; right-drag rotates camera without wasting M2!
+      triggerAbility('m2');
+    }
     if (e.button === 0 || e.button === 2) dragging = false;
   };
   const onMouseMove = (e: MouseEvent) => {
     if (!running || gameOver) return;
+    if (dragging && Math.hypot(e.clientX - rightDownX, e.clientY - rightDownY) > 6) {
+      rightMoved = true;
+    }
     if (document.pointerLockElement === canvas) {
       camYaw -= e.movementX * 0.0028;
       camPitch = THREE.MathUtils.clamp(camPitch + e.movementY * 0.0024, -0.22, 0.85);
@@ -1566,7 +1602,11 @@ export function mountRor2Roguelike(onExit: () => void) {
     if (keys.has('d')) moveDir.add(right);
     if (keys.has('a')) moveDir.sub(right);
 
-    const speedMult = (1 + getStack('goat_hoof') * 0.15) * (stealthTimer > 0 ? 1.65 : 1) * (chargeTimer > 0 ? 2.2 : 1);
+    // Passive RoR2 Survivor Regeneration + Sanctuary Kit (medkit)
+    const baseRegen = survivor.id === 'bear' ? 3.8 : survivor.id === 'cat' ? 2.6 : 2.0;
+    hp = Math.min(maxHp, hp + (baseRegen + getStack('medkit') * 2.5) * dt);
+
+    const speedMult = (1 + getStack('wax_wing') * 0.16) * (stealthTimer > 0 ? 1.65 : 1) * (chargeTimer > 0 ? 2.2 : 1);
     const spd = survivor.speed * speedMult;
 
     if (chargeTimer > 0) {
@@ -1596,6 +1636,17 @@ export function mountRor2Roguelike(onExit: () => void) {
     playerPos.x = THREE.MathUtils.clamp(playerPos.x, -74, 74);
     playerPos.z = THREE.MathUtils.clamp(playerPos.z, -74, 74);
 
+    // Smooth Cylinder Collision against Tree Trunks & Boulders
+    for (const ob of obstacles) {
+      const dx = playerPos.x - ob.x;
+      const dz = playerPos.z - ob.z;
+      const d = Math.hypot(dx, dz);
+      if (d < ob.r && d > 0.0001) {
+        playerPos.x = ob.x + (dx / d) * ob.r;
+        playerPos.z = ob.z + (dz / d) * ob.r;
+      }
+    }
+
     const floorY = getTerrainHeight(playerPos.x, playerPos.z);
     if (playerPos.y <= floorY) {
       if (pounceActive) {
@@ -1611,7 +1662,7 @@ export function mountRor2Roguelike(onExit: () => void) {
       playerPos.y = floorY;
       playerVel.y = 0;
       onGround = true;
-      jumpsLeft = survivor.maxJumps + getStack('hopoo_feather');
+      jumpsLeft = survivor.maxJumps + getStack('wax_wing');
     } else {
       onGround = false;
     }
@@ -1625,14 +1676,24 @@ export function mountRor2Roguelike(onExit: () => void) {
       }
     }
 
-    // Pickups
+    // Pickups (pop out briefly, then magnet smoothly to player so opened chest items visibly attach!)
     for (let i = pickups.length - 1; i >= 0; i--) {
       const p = pickups[i];
       p.bobPhase += dt * 3;
-      p.mesh.position.y = getTerrainHeight(p.pos.x, p.pos.z) + 1.4 + Math.sin(p.bobPhase) * 0.25;
-      p.mesh.rotation.y += dt * 1.8;
-      if (p.pos.distanceTo(playerPos) < 3.0) {
+      const distToPlayer = p.pos.distanceTo(playerPos);
+      if (distToPlayer < 7.5 && p.bobPhase > 1.1) {
+        const pull = playerPos.clone().add(new THREE.Vector3(0, 1.2, 0)).sub(p.pos).normalize();
+        p.pos.addScaledVector(pull, dt * 18);
+      } else {
+        p.mesh.position.y = getTerrainHeight(p.pos.x, p.pos.z) + 1.4 + Math.sin(p.bobPhase) * 0.25;
+      }
+      p.mesh.rotation.y += dt * 2.2;
+      if (p.pos.distanceTo(playerPos) < 2.8) {
         itemCounts.set(p.item.id, (itemCounts.get(p.item.id) ?? 0) + 1);
+        if (p.item.id === 'medkit') {
+          maxHp += 25;
+          hp = Math.min(maxHp, hp + 25);
+        }
         attachItemVisual(p.item);
         renderItemBar();
         playCoinCollectSound();
@@ -1706,18 +1767,19 @@ export function mountRor2Roguelike(onExit: () => void) {
         continue;
       }
 
-      const toPlayer = playerPos.clone().add(new THREE.Vector3(0, 2.2, 0)).sub(e.pos);
+      const targetHoverH = e.isBoss ? 3.2 : 1.35;
+      const toPlayer = playerPos.clone().add(new THREE.Vector3(0, targetHoverH, 0)).sub(e.pos);
       const dist = toPlayer.length();
       const dir = toPlayer.clone().normalize();
       e.vel.lerp(dir.multiplyScalar(e.speed), dt * 3);
       e.pos.addScaledVector(e.vel, dt);
-      const minY = getTerrainHeight(e.pos.x, e.pos.z) + (e.isBoss ? 3.5 : 2.0);
+      const minY = getTerrainHeight(e.pos.x, e.pos.z) + (e.isBoss ? 3.0 : 1.25);
       if (e.pos.y < minY) e.pos.y = minY;
 
       e.attackCd -= dt;
-      if (e.attackCd <= 0 && dist < 34) {
-        e.attackCd = e.isBoss ? 1.8 : 2.8;
-        fireProjectile(e.pos.clone(), dir, e.isBoss ? 22 : 16, e.damage, false, 0xef4444, 0, false, 0);
+      if (e.attackCd <= 0 && dist < 32) {
+        e.attackCd = e.isBoss ? 1.9 : stageNum === 1 ? 3.6 : 2.8;
+        fireProjectile(e.pos.clone(), dir, e.isBoss ? 22 : 15, e.damage, false, 0xef4444, 0, false, 0);
       }
 
       if (dist < e.radius + 1.2 && invulnTimer <= 0) {

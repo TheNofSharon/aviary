@@ -249,7 +249,7 @@ export const ENEMY_ENTRIES: EnemyLogEntry[] = [
     threatType: 'High-Speed Aerial Dive',
     description: 'A sharp-eyed bird of prey that circles high above the tree line before locking onto any bird and executing sudden supersonic dive attacks.',
     weaknessStrategy: 'Use your Slingshot to click directly on its body as soon as it enters. Acorn Sniper (Nutty) or Spike can deflect its dive trajectory.',
-    spriteKey: 'enemy_hawk',
+    spriteKey: 'bird_hawk_2',
   },
   {
     id: 'crow',
@@ -261,7 +261,7 @@ export const ENEMY_ENTRIES: EnemyLogEntry[] = [
     threatType: 'Currency Thefts & Swerving Feints',
     description: 'An intelligent, crafty corvid attracted to all things shiny. Swerves through the flock to snatch silver and gold coins right out of mid-air.',
     weaknessStrategy: 'Prioritize collecting high-value coins quickly before the crow swoops. Flutter the Butterfly and Spike the Hedgehog help scoop coins first.',
-    spriteKey: 'enemy_crow',
+    spriteKey: 'bird_crow_2',
   },
   {
     id: 'cat',

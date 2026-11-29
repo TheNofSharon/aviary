@@ -167,10 +167,9 @@ export class MenuFeederCamera {
     this.camW = width;
     this.camH = height;
 
-    // Supersampled 3D render resolution for crisp display on high-DPI/Retina screens
-    const dpr = Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1)));
-    this.rtW = Math.round(width * dpr);
-    this.rtH = Math.round(height * dpr);
+    // Native 1x 3D render resolution (antialias: true on WebGLRenderer keeps edges crisp without 4x Retina copy cost)
+    this.rtW = Math.round(width);
+    this.rtH = Math.round(height);
 
     this.container = scene.add.container(0, 0);
 
@@ -646,6 +645,28 @@ export class MenuFeederCamera {
     const x2 = this.camCenterX + this.camW / 2;
     const y2 = this.camCenterY + this.camH / 2;
 
+    // Static wide-angle fisheye optical vignette (baked once on GPU instead of redrawn on CPU every frame!)
+    const vigKey = '__menu_feeder_cam_vignette';
+    if (!this.scene.textures.exists(vigKey)) {
+      const vigTex = this.scene.textures.createCanvas(vigKey, 256, 256);
+      if (vigTex) {
+        const vctx = vigTex.context;
+        const vig = vctx.createRadialGradient(128, 128, 256 * 0.36, 128, 128, 256 * 0.72);
+        vig.addColorStop(0, 'rgba(0,0,0,0)');
+        vig.addColorStop(0.75, 'rgba(9,13,22,0.12)');
+        vig.addColorStop(1, 'rgba(9,13,22,0.48)');
+        vctx.fillStyle = vig;
+        vctx.fillRect(0, 0, 256, 256);
+        vigTex.refresh();
+      }
+    }
+    if (this.scene.textures.exists(vigKey)) {
+      const vigImg = this.scene.add
+        .image(this.camCenterX, this.camCenterY, vigKey)
+        .setDisplaySize(this.camW, this.camH);
+      this.container.add(vigImg);
+    }
+
     // Outer Weatherproof Cedar & Metallic Frame + Curved Lens Glass Highlight
     const lensVignette = this.scene.add.graphics();
     lensVignette.lineStyle(3, 0xffffff, 0.14);
@@ -823,16 +844,16 @@ export class MenuFeederCamera {
     switch (speciesKey) {
       case 'sparrow':
       case 'canary':
-        return 0.85;
       case 'mama':
+        return 0.78;
       case 'nightingale':
-        return 0.95;
+        return 0.84;
       case 'owl':
-        return 1.12;
+        return 1.08;
       case 'crow':
         return 1.22;
       case 'toucan':
-        return 1.30;
+        return 1.32;
       default:
         return 1.0;
     }
@@ -955,12 +976,14 @@ export class MenuFeederCamera {
 
   /** Spawns a flock of authentic 3D birds arriving from all directions */
   private spawnVisitorFlock() {
+    const activeCount = this.visitors.filter((v) => v.state !== 'flying_out').length;
+    if (activeCount >= 4) return;
     const freeSlots = this.slots.filter((s) => !s.occupied);
     if (freeSlots.length === 0) return;
 
     const r = Math.random();
-    let groupSize = r < 0.4 ? 1 : r < 0.85 ? 2 : 3;
-    groupSize = Math.min(groupSize, freeSlots.length);
+    let groupSize = r < 0.5 ? 1 : 2;
+    groupSize = Math.min(groupSize, freeSlots.length, 4 - activeCount);
 
     const isMatching = Math.random() < 0.6;
     const baseOpt = FEEDER_SPECIES[Math.floor(Math.random() * FEEDER_SPECIES.length)];
@@ -1189,36 +1212,33 @@ export class MenuFeederCamera {
     // 4. Check for Friendly Chill Interactions between nearby birds
     this.checkFriendlyInteractions();
 
-    // 5. Render Three.js Scene onto CanvasTexture (supersampled resolution)
+    // 5. Render Three.js Scene onto CanvasTexture
     const renderer = getSharedRenderer();
     if (renderer && this.canvasTex && this.displayImage?.scene) {
       renderer.setSize(this.rtW, this.rtH, false);
+      renderer.setPixelRatio(1);
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, this.rtW, this.rtH);
+      if (renderer.shadowMap.enabled) {
+        renderer.shadowMap.enabled = false;
+      }
       renderer.render(this.threeScene, this.camera);
 
-      const ctx = this.canvasTex.context;
-      ctx.clearRect(0, 0, this.rtW, this.rtH);
-      ctx.drawImage(renderer.domElement, 0, 0, this.rtW, this.rtH);
-      // Soft wide-angle fisheye optical vignette clipped inside the camera viewport
-      const vig = ctx.createRadialGradient(
-        this.rtW * 0.5,
-        this.rtH * 0.5,
-        Math.min(this.rtW, this.rtH) * 0.36,
-        this.rtW * 0.5,
-        this.rtH * 0.5,
-        Math.max(this.rtW, this.rtH) * 0.72
-      );
-      vig.addColorStop(0, 'rgba(0,0,0,0)');
-      vig.addColorStop(0.75, 'rgba(9,13,22,0.12)');
-      vig.addColorStop(1, 'rgba(9,13,22,0.48)');
-      ctx.fillStyle = vig;
-      ctx.fillRect(0, 0, this.rtW, this.rtH);
-      this.canvasTex.refresh();
+      const glRenderer = this.scene.game.renderer as any;
+      const src = this.canvasTex.source[0];
+      if (glRenderer?.canvasToTexture && src?.glTexture) {
+        glRenderer.canvasToTexture(renderer.domElement, src.glTexture, true, src.flipY);
+      } else {
+        const ctx = this.canvasTex.context;
+        ctx.drawImage(renderer.domElement, 0, 0, this.rtW, this.rtH);
+        this.canvasTex.refresh();
+      }
     }
   }
 
   /** Keeps non-flying birds from overlapping or colliding inside the bowl */
   private resolveBirdCollisions(dt: number) {
-    const minSep = 0.88;
+    const minSep = 1.08;
     for (let i = 0; i < this.visitors.length; i++) {
       const a = this.visitors[i];
       if (a.state === 'flying_in' || a.state === 'flying_out') continue;
@@ -1251,118 +1271,114 @@ export class MenuFeederCamera {
 
   /** Physical simulation loop for 3D seeds with strict rim containment and rolling friction */
   private updatePhysicalSeeds(dt: number) {
-    const subSteps = 2;
-    const subDt = dt / subSteps;
+    const subDt = Math.min(0.033, dt);
     const maxContainmentRadius = 1.68; // Hard rim boundary: seeds never escape
 
-    for (let step = 0; step < subSteps; step++) {
-      for (let i = this.physicalSeeds.length - 1; i >= 0; i--) {
-        const seed = this.physicalSeeds[i];
+    for (let i = this.physicalSeeds.length - 1; i >= 0; i--) {
+      const seed = this.physicalSeeds[i];
 
-        // Eaten seeds shrink into mouth and despawn
-        if (seed.isEaten) {
-          seed.eatScale = Math.max(0, seed.eatScale - subDt * 5.5);
-          seed.mesh.scale.setScalar(seed.eatScale);
-          if (seed.eatScale <= 0) {
-            this.threeScene.remove(seed.mesh);
-            this.physicalSeeds.splice(i, 1);
-            this.updateSeedCounter();
-          }
-          continue;
+      // Eaten seeds shrink into mouth and despawn
+      if (seed.isEaten) {
+        seed.eatScale = Math.max(0, seed.eatScale - subDt * 5.5);
+        seed.mesh.scale.setScalar(seed.eatScale);
+        if (seed.eatScale <= 0) {
+          this.threeScene.remove(seed.mesh);
+          this.physicalSeeds.splice(i, 1);
+          this.updateSeedCounter();
         }
-
-        // 1. Gravity & Air Drag
-        seed.vel.y += -9.8 * subDt;
-        seed.vel.x *= (1.0 - 0.45 * subDt);
-        seed.vel.z *= (1.0 - 0.45 * subDt);
-
-        // 2. Position Integration
-        seed.pos.addScaledVector(seed.vel, subDt);
-        seed.rot.x += seed.rotVel.x * subDt;
-        seed.rot.y += seed.rotVel.y * subDt;
-        seed.rot.z += seed.rotVel.z * subDt;
-
-        // 3. Collision with Parabolic Dish Floor
-        const dx = seed.pos.x - this.bowlCenter.x;
-        const dz = seed.pos.z - this.bowlCenter.z;
-        const r = Math.hypot(dx, dz);
-        const floorY = this.getBowlSurfaceHeight(seed.pos.x, seed.pos.z) + seed.radius;
-
-        if (seed.pos.y <= floorY) {
-          seed.pos.y = floorY;
-
-          // Strong ground rolling friction so seeds settle naturally where they land
-          seed.vel.x *= Math.max(0, 1.0 - 11.0 * subDt);
-          seed.vel.z *= Math.max(0, 1.0 - 11.0 * subDt);
-          seed.rotVel.multiplyScalar(Math.max(0, 1.0 - 12.0 * subDt));
-
-          // Only gently roll inward right at the steep outer rim lip (r > 1.38)
-          if (r > 1.38) {
-            seed.vel.x -= (dx / (r + 1e-4)) * ((r - 1.38) * 1.4) * subDt;
-            seed.vel.z -= (dz / (r + 1e-4)) * ((r - 1.38) * 1.4) * subDt;
-          } else if (Math.hypot(seed.vel.x, seed.vel.z) < 0.08) {
-            seed.vel.x = 0;
-            seed.vel.z = 0;
-          }
-
-          // Bounce damping
-          if (seed.vel.y < 0) {
-            seed.vel.y = -seed.vel.y * 0.16;
-          }
-        }
-
-        // 4. Strict Impenetrable Rim Containment (seeds stay in the bowl!)
-        if (r > maxContainmentRadius) {
-          seed.pos.x = this.bowlCenter.x + (dx / r) * maxContainmentRadius;
-          seed.pos.z = this.bowlCenter.z + (dz / r) * maxContainmentRadius;
-
-          // Invert outward radial velocity component
-          const vDotR = seed.vel.x * (dx / r) + seed.vel.z * (dz / r);
-          if (vDotR > 0) {
-            seed.vel.x -= (dx / r) * vDotR * 1.6;
-            seed.vel.z -= (dz / r) * vDotR * 1.6;
-          }
-          seed.vel.x *= 0.5;
-          seed.vel.z *= 0.5;
-        }
-
-        // 5. Seed-to-seed soft separation: keeps seeds from overlapping into a single point
-        for (let j = i - 1; j >= Math.max(0, i - 12); j--) {
-          const sB = this.physicalSeeds[j];
-          if (sB.isEaten) continue;
-          const sDistSq = seed.pos.distanceToSquared(sB.pos);
-          const minD = seed.radius + sB.radius;
-          if (sDistSq < minD * minD && sDistSq > 1e-6) {
-            const sDist = Math.sqrt(sDistSq);
-            const overlap = (minD - sDist) * 0.5;
-            const sepX = ((seed.pos.x - sB.pos.x) / sDist) * overlap;
-            const sepZ = ((seed.pos.z - sB.pos.z) / sDist) * overlap;
-            seed.pos.x += sepX;
-            seed.pos.z += sepZ;
-            sB.pos.x -= sepX;
-            sB.pos.z -= sepZ;
-          }
-        }
-
-        // 6. Interaction with Bird Feet / Actions (Gentle shuffle, no launching seeds)
-        for (const v of this.visitors) {
-          if (!v.isHopping && !v.mouthOpen) continue;
-          const birdPos = v.model.group.position;
-          const dFoot = birdPos.distanceTo(seed.pos);
-
-          if (dFoot < 0.28) {
-            const kx = (seed.pos.x - birdPos.x) / (dFoot + 1e-3);
-            const kz = (seed.pos.z - birdPos.z) / (dFoot + 1e-3);
-
-            seed.vel.x = Math.max(-0.4, Math.min(0.4, seed.vel.x + kx * 0.25));
-            seed.vel.z = Math.max(-0.4, Math.min(0.4, seed.vel.z + kz * 0.25));
-            seed.vel.y = Math.min(0.2, seed.vel.y + 0.12);
-          }
-        }
-
-        seed.mesh.position.copy(seed.pos);
-        seed.mesh.rotation.copy(seed.rot);
+        continue;
       }
+
+      // Interaction with Bird Feet / Actions wakes nearby seeds
+      for (const v of this.visitors) {
+        if (!v.isHopping && !v.mouthOpen) continue;
+        const birdPos = v.model.group.position;
+        const dFoot = birdPos.distanceTo(seed.pos);
+        if (dFoot < 0.28) {
+          const kx = (seed.pos.x - birdPos.x) / (dFoot + 1e-3);
+          const kz = (seed.pos.z - birdPos.z) / (dFoot + 1e-3);
+          seed.vel.x = Math.max(-0.4, Math.min(0.4, seed.vel.x + kx * 0.25));
+          seed.vel.z = Math.max(-0.4, Math.min(0.4, seed.vel.z + kz * 0.25));
+          seed.vel.y = Math.min(0.2, seed.vel.y + 0.12);
+        }
+      }
+
+      const floorY = this.getBowlSurfaceHeight(seed.pos.x, seed.pos.z) + seed.radius;
+      const isSleeping =
+        seed.pos.y <= floorY + 0.004 &&
+        seed.vel.x * seed.vel.x + seed.vel.y * seed.vel.y + seed.vel.z * seed.vel.z < 0.0005;
+      if (isSleeping) continue;
+
+      // 1. Gravity & Air Drag
+      seed.vel.y += -9.8 * subDt;
+      seed.vel.x *= 1.0 - 0.45 * subDt;
+      seed.vel.z *= 1.0 - 0.45 * subDt;
+
+      // 2. Position Integration
+      seed.pos.addScaledVector(seed.vel, subDt);
+      seed.rot.x += seed.rotVel.x * subDt;
+      seed.rot.y += seed.rotVel.y * subDt;
+      seed.rot.z += seed.rotVel.z * subDt;
+
+      // 3. Collision with Parabolic Dish Floor
+      const dx = seed.pos.x - this.bowlCenter.x;
+      const dz = seed.pos.z - this.bowlCenter.z;
+      const r = Math.hypot(dx, dz);
+      const newFloorY = this.getBowlSurfaceHeight(seed.pos.x, seed.pos.z) + seed.radius;
+
+      if (seed.pos.y <= newFloorY) {
+        seed.pos.y = newFloorY;
+        seed.vel.x *= Math.max(0, 1.0 - 11.0 * subDt);
+        seed.vel.z *= Math.max(0, 1.0 - 11.0 * subDt);
+        seed.rotVel.multiplyScalar(Math.max(0, 1.0 - 12.0 * subDt));
+
+        if (r > 1.38) {
+          seed.vel.x -= (dx / (r + 1e-4)) * ((r - 1.38) * 1.4) * subDt;
+          seed.vel.z -= (dz / (r + 1e-4)) * ((r - 1.38) * 1.4) * subDt;
+        } else if (Math.hypot(seed.vel.x, seed.vel.z) < 0.08) {
+          seed.vel.x = 0;
+          seed.vel.z = 0;
+        }
+
+        if (seed.vel.y < 0) {
+          seed.vel.y = Math.abs(seed.vel.y) < 0.12 ? 0 : -seed.vel.y * 0.16;
+        }
+      }
+
+      // 4. Strict Impenetrable Rim Containment
+      if (r > maxContainmentRadius) {
+        seed.pos.x = this.bowlCenter.x + (dx / r) * maxContainmentRadius;
+        seed.pos.z = this.bowlCenter.z + (dz / r) * maxContainmentRadius;
+        const vDotR = seed.vel.x * (dx / r) + seed.vel.z * (dz / r);
+        if (vDotR > 0) {
+          seed.vel.x -= (dx / r) * vDotR * 1.6;
+          seed.vel.z -= (dz / r) * vDotR * 1.6;
+        }
+        seed.vel.x *= 0.5;
+        seed.vel.z *= 0.5;
+      }
+
+      // 5. Seed-to-seed soft separation for moving seeds
+      for (let j = i - 1; j >= Math.max(0, i - 10); j--) {
+        const sB = this.physicalSeeds[j];
+        if (sB.isEaten) continue;
+        const sDistSq = seed.pos.distanceToSquared(sB.pos);
+        const minD = seed.radius + sB.radius;
+        if (sDistSq < minD * minD && sDistSq > 1e-6) {
+          const sDist = Math.sqrt(sDistSq);
+          const overlap = (minD - sDist) * 0.5;
+          const sepX = ((seed.pos.x - sB.pos.x) / sDist) * overlap;
+          const sepZ = ((seed.pos.z - sB.pos.z) / sDist) * overlap;
+          seed.pos.x += sepX;
+          seed.pos.z += sepZ;
+          sB.pos.x -= sepX;
+          sB.pos.z -= sepZ;
+          sB.mesh.position.copy(sB.pos);
+        }
+      }
+
+      seed.mesh.position.copy(seed.pos);
+      seed.mesh.rotation.copy(seed.rot);
     }
   }
 

@@ -6,6 +6,7 @@ import type { BranchDef, FoliageType, TreeDef, LevelLayoutDef } from './LevelDes
 import { getWorldAndStage } from './data';
 import {
   Songbird3D,
+  apply3DColorVariant,
   buildEgg3D,
   buildFeather3D,
   buildFood3D,
@@ -108,7 +109,7 @@ export function getSharedRenderer(): THREE.WebGLRenderer | null {
       if (v === r.getPixelRatio()) return;
       origSetPixelRatio(v);
     };
-    r.shadowMap.enabled = true;
+    r.shadowMap.enabled = false;
     r.shadowMap.type = THREE.PCFShadowMap;
     r.localClippingEnabled = true;
     r.outputColorSpace = THREE.SRGBColorSpace;
@@ -415,14 +416,7 @@ export class Stage3D {
     this.threeScene.add(new THREE.HemisphereLight(0xeaf6ff, 0x6e5d3c, 1.2));
     const sun = new THREE.DirectionalLight(0xfff1d2, 2.75);
     sun.position.set(-8, 16, 18);
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(1024, 1024);
-    sun.shadow.camera.left = -20;
-    sun.shadow.camera.right = 20;
-    sun.shadow.camera.top = 12;
-    sun.shadow.camera.bottom = -12;
-    sun.shadow.bias = -0.0005;
-    sun.shadow.normalBias = 0.025;
+    sun.castShadow = false;
     this.threeScene.add(sun);
 
     const fill = new THREE.DirectionalLight(0xc2dcff, 0.85);
@@ -435,18 +429,26 @@ export class Stage3D {
 
     this.threeScene.add(this.envGroup, this.spotsGroup, this.entitiesGroup);
 
+    const rtW = 960;
+    const rtH = 540;
     const texKey = '__aviary_stage3d_rt';
     if (scene.textures.exists(texKey)) {
-      this.canvasTex = scene.textures.get(texKey) as Phaser.Textures.CanvasTexture;
+      const existing = scene.textures.get(texKey) as Phaser.Textures.CanvasTexture;
+      if (existing.width !== rtW || existing.height !== rtH) {
+        scene.textures.remove(texKey);
+        this.canvasTex = scene.textures.createCanvas(texKey, rtW, rtH) ?? undefined;
+      } else {
+        this.canvasTex = existing;
+      }
     } else {
-      this.canvasTex = scene.textures.createCanvas(texKey, W, H) ?? undefined;
+      this.canvasTex = scene.textures.createCanvas(texKey, rtW, rtH) ?? undefined;
     }
 
     if (this.canvasTex) {
       this.displayImage = scene.add
         .image(W / 2, H / 2, texKey)
-        .setDepth(14.5)
-        .setScrollFactor(0);
+        .setDisplaySize(W, H)
+        .setDepth(14.5);
     }
 
     this.rebuildEnvironment();
@@ -455,7 +457,7 @@ export class Stage3D {
 
   /** Pre-creates and shader-compiles common predator 3D models at stage load to prevent spawn-time frame hitches. */
   private prewarmPredators() {
-    const prewarmKinds: AerialPredatorKind[] = ['bat', 'bat', 'crow', 'crow', 'hawk', 'wyvern'];
+    const prewarmKinds: AerialPredatorKind[] = ['bat', 'crow', 'hawk'];
     const spawnedGroups: THREE.Object3D[] = [];
 
     for (const kind of prewarmKinds) {
@@ -477,15 +479,14 @@ export class Stage3D {
     spawnedGroups.push(snake.group);
     this.snakePool.push(snake);
 
-    for (let i = 0; i < 2; i++) {
-      const sp = new Spider3D({ palette: 'weaver', scale: 0.82 });
-      this.entitiesGroup.add(sp.group);
-      spawnedGroups.push(sp.group);
-      this.spiderPool.push(sp);
-    }
+    const sp = new Spider3D({ palette: 'weaver', scale: 0.82 });
+    this.entitiesGroup.add(sp.group);
+    spawnedGroups.push(sp.group);
+    this.spiderPool.push(sp);
 
     const renderer = getSharedRenderer();
     if (renderer) {
+      renderer.shadowMap.enabled = false;
       renderer.compile(this.threeScene, this.camera);
     }
     for (const g of spawnedGroups) {
@@ -606,9 +607,12 @@ export class Stage3D {
         geo = null;
       }
       if (!geo) return; // leave the environment untouched if anything is incompatible
+      for (const cg of b.geos) {
+        if (cg !== geo) cg.dispose();
+      }
       const mesh = new THREE.Mesh(geo, b.mat);
-      mesh.castShadow = b.cast;
-      mesh.receiveShadow = b.recv;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
       merged.push(mesh);
     }
 
@@ -1217,24 +1221,28 @@ export class Stage3D {
     this.syncCoins(dt);
     this.stickBug?.update(dt);
 
-    const rw = this.birdMap.size > 20 ? 960 : W;
-    const rh = this.birdMap.size > 20 ? 540 : H;
+    const rw = this.canvasTex.width;
+    const rh = this.canvasTex.height;
     renderer.setSize(rw, rh, false);
     renderer.setPixelRatio(1);
     renderer.setScissorTest(false);
     renderer.setViewport(0, 0, rw, rh);
     renderer.setClearColor(0x000000, 0);
-    // Skip expensive full-scene shadow pass when flock size is large
-    const wantShadows = this.birdMap.size <= 20;
-    if (renderer.shadowMap.enabled !== wantShadows) {
-      renderer.shadowMap.enabled = wantShadows;
+    if (renderer.shadowMap.enabled) {
+      renderer.shadowMap.enabled = false;
     }
     renderer.render(this.threeScene, this.camera);
 
-    const ctx = this.canvasTex.context;
-    ctx.clearRect(0, 0, W, H);
-    ctx.drawImage(renderer.domElement, 0, 0, rw, rh, 0, 0, W, H);
-    this.canvasTex.refresh();
+    const glRenderer = this.scene.game.renderer as any;
+    const src = this.canvasTex.source[0];
+    if (glRenderer?.canvasToTexture && src?.glTexture) {
+      glRenderer.canvasToTexture(renderer.domElement, src.glTexture, true, src.flipY);
+    } else {
+      const ctx = this.canvasTex.context;
+      ctx.clearRect(0, 0, rw, rh);
+      ctx.drawImage(renderer.domElement, 0, 0, rw, rh);
+      this.canvasTex.refresh();
+    }
   }
 
   private syncSpots() {
@@ -1247,42 +1255,39 @@ export class Stage3D {
     }
 
     for (const sp of this.scene.spots) {
-      const surf = this.sampleTreeSurface(sp.x, sp.y, 'branch', 95);
-      const nestPos = surf
-        ? new THREE.Vector3(
-            surf.spinePt.x,
-            surf.spinePt.y + surf.radius * 0.72,
-            surf.spinePt.z + 0.08
-          )
-        : toWorld(sp.x, sp.y + 4, -0.68);
-      const brDef = surf?.branchDef;
-      const nestStyle: NestStyle = (brDef?.nestStyle as NestStyle) ?? 'twig_cup';
-      const nestScale = 0.82 * (brDef?.nestScale ?? 1.0);
-
       let entry = this.spotMap.get(sp);
       if (!entry) {
+        const surf = this.sampleTreeSurface(sp.x, sp.y, 'branch', 95);
+        const nestPos = surf
+          ? new THREE.Vector3(
+              surf.spinePt.x,
+              surf.spinePt.y + surf.radius * 0.72,
+              surf.spinePt.z + 0.08
+            )
+          : toWorld(sp.x, sp.y + 4, -0.68);
+        const brDef = surf?.branchDef;
+        const initStyle: NestStyle = (brDef?.nestStyle as NestStyle) ?? 'twig_cup';
+        const initScale = 0.82 * (brDef?.nestScale ?? 1.0);
         const grp = new THREE.Group();
         grp.position.copy(nestPos);
         this.spotsGroup.add(grp);
-        entry = { group: grp, nestStage: -1, nestStyle, nestScale, hasEgg: false };
+        entry = { group: grp, nestStage: -1, nestStyle: initStyle, nestScale: initScale, hasEgg: false };
         this.spotMap.set(sp, entry);
-      } else {
-        entry.group.position.copy(nestPos);
       }
+      const nestStyle = (entry.nestStyle as NestStyle) ?? 'twig_cup';
+      const nestScale = entry.nestScale ?? 0.82;
 
       // Sync 3D woven twig nest stage & style
       const stage = sp.nest ? Math.max(0, Math.min(6, sp.nestStage ?? 0)) : 0;
       if (sp.nestImg) {
         sp.nestImg.setAlpha(0.001);
       }
-      if (stage !== entry.nestStage || nestStyle !== entry.nestStyle || nestScale !== entry.nestScale) {
+      if (stage !== entry.nestStage) {
         if (entry.nestMesh) {
           entry.group.remove(entry.nestMesh);
           entry.nestMesh = undefined;
         }
         entry.nestStage = stage;
-        entry.nestStyle = nestStyle;
-        entry.nestScale = nestScale;
         if (stage > 0) {
           const nest3d = buildNest3D(stage, nestStyle);
           nest3d.scale.setScalar(nestScale);
@@ -1394,6 +1399,9 @@ export class Stage3D {
         entry.model.group.position.copy(toWorld(b.spr.x, b.spr.y + 15, mWz));
         entry.model.group.scale.setScalar(0.85 * b.scale * mScale);
         entry.model.syncFromGame({ dir: b.dir, vx, vy }, dt);
+        if ((b.colorVariant && b.colorVariant !== 'normal') || entry.model.group.userData.__lastVariant) {
+          apply3DColorVariant(entry.model.group, b.colorVariant, this.scene.time.now * 0.001);
+        }
         continue;
       }
 
@@ -1415,7 +1423,15 @@ export class Stage3D {
         entry.model.group.visible = !b.hidden && b.spr.visible;
         if (!entry.model.group.visible) continue;
 
-        const fWz = 0.65 + (i % 16) * 0.65;
+        const anyB = b as any;
+        const fState = anyB.hfState ?? 'idle';
+        let fWz = 0.65 + (i % 6) * 0.22;
+        if (fState !== 'leap' && b.spr.y < 580) {
+          const surf = this.sampleTreeSurface(b.spr.x, b.spr.y, 'branch', 65);
+          if (surf) {
+            fWz = surf.spinePt.z + 0.12;
+          }
+        }
         const fScale = (CAM_Z - fWz) / CAM_Z;
         if (b.dead) {
           const fade = Math.max(0.02, b.spr.alpha);
@@ -1431,17 +1447,37 @@ export class Stage3D {
         const vy = (b.spr.y - entry.prevY) / dt;
         entry.prevX = b.spr.x;
         entry.prevY = b.spr.y;
-        entry.model.group.position.copy(toWorld(b.spr.x, b.spr.y + 16, fWz));
-        entry.model.group.scale.setScalar(0.85 * b.scale * fScale);
+
+        const worldPos = toWorld(b.spr.x, b.spr.y + 14, fWz);
+        entry.model.group.position.copy(worldPos);
+        const modelScale = 0.85 * b.scale * fScale;
+        entry.model.group.scale.setScalar(modelScale);
+
+        let tongueDx = 0;
+        let tongueDy = 0;
+        const tongueExt = anyB.hfTongueExt ?? 0;
+        if (tongueExt > 0.01 && anyB.hfTongueTx !== undefined && anyB.hfTongueTy !== undefined) {
+          const tWorld = toWorld(anyB.hfTongueTx, anyB.hfTongueTy, fWz);
+          tongueDx = (tWorld.x - worldPos.x) / modelScale;
+          tongueDy = (tWorld.y - worldPos.y) / modelScale;
+        }
+
         entry.model.syncFromGame(
           {
             dir: b.dir,
             vx,
             vy,
-            isSnapping: b.state === 'seek',
+            isSnapping: fState === 'tongue' || b.state === 'seek',
+            frogState: fState,
+            tongueDx,
+            tongueDy,
+            tongueExt,
           },
           dt,
         );
+        if ((b.colorVariant && b.colorVariant !== 'normal') || entry.model.group.userData.__lastVariant) {
+          apply3DColorVariant(entry.model.group, b.colorVariant, this.scene.time.now * 0.001);
+        }
         continue;
       }
 
@@ -1507,6 +1543,9 @@ export class Stage3D {
           },
           dt,
         );
+        if ((b.colorVariant && b.colorVariant !== 'normal') || entry.model.group.userData.__lastVariant) {
+          apply3DColorVariant(entry.model.group, b.colorVariant, this.scene.time.now * 0.001);
+        }
         continue;
       }
 
@@ -1665,6 +1704,9 @@ export class Stage3D {
           },
           dt,
         );
+        if ((b.colorVariant && b.colorVariant !== 'normal') || entry.model.group.userData.__lastVariant) {
+          apply3DColorVariant(entry.model.group, b.colorVariant, this.scene.time.now * 0.001);
+        }
         continue;
       }
 
@@ -2681,16 +2723,10 @@ export class Stage3D {
         entry.prevY = py;
 
         let frogWz = petWz;
-        if (p.img.y < 580 && this.scene.currentLayout?.trees) {
-          for (const tree of this.scene.currentLayout.trees) {
-            for (const br of tree.branches) {
-              const bx = br.nest ? (br.nestX ?? br.x) : br.x;
-              const by = br.nest ? (br.nestY ?? br.y) : br.y;
-              if (Math.hypot(px - bx, p.img.y - by) < 42 || Math.hypot(px - br.x, p.img.y - br.y) < 42) {
-                frogWz = -0.25 + (br.depth ?? 0) + 0.35;
-                break;
-              }
-            }
+        if (p.img.y < 580 && (anyP.frogState ?? 'idle') !== 'leap') {
+          const surf = this.sampleTreeSurface(px, p.img.y, 'branch', 60);
+          if (surf) {
+            frogWz = surf.spinePt.z + 0.14;
           }
         }
         const frogZScale = (CAM_Z - frogWz) / CAM_Z;
@@ -3947,11 +3983,13 @@ export class Stage3D {
         continue;
       }
 
-      if (pr.kind === 'weasel') {
+      if (pr.kind === 'weasel' || pr.kind === 'raccoon') {
         let entry = this.weaselMap.get(pr);
         if (!entry) {
-          const model = new Weasel3D({ palette: 'stoat', scale: 1.25 });
-          this.entitiesGroup.add(model.group);
+          const pooled = this.weaselPool.pop();
+          const model = pooled ?? new Weasel3D({ palette: pr.kind === 'raccoon' ? 'marten' : 'stoat', scale: pr.kind === 'raccoon' ? 1.4 : 1.25 });
+          model.group.visible = true;
+          if (!pooled) this.entitiesGroup.add(model.group);
           entry = { model, prevX: pr.spr.x, prevY: pr.spr.y };
           this.weaselMap.set(pr, entry);
         }
@@ -4164,8 +4202,8 @@ export class Stage3D {
       }
     }
 
-    // World 5 Titanoraptor / ShadowRoc Boss
-    if (this.scene.shadowRocBoss && !this.scene.shadowRocBoss.dying) {
+    // World 5 Titanoraptor / ShadowRoc Boss (stays 3D even during dying animation!)
+    if (this.scene.shadowRocBoss && this.scene.shadowRocBoss.spr?.scene) {
       const boss = this.scene.shadowRocBoss;
       if (!this.bossModel) {
         this.bossModel = new Titanoraptor3D();
@@ -4178,6 +4216,7 @@ export class Stage3D {
       const bossWz = 24.0;
       this.bossModel.group.position.copy(toWorld(boss.spr.x, boss.spr.y + 42, bossWz));
       this.bossModel.group.scale.setScalar(1.65 * ((CAM_Z - bossWz) / CAM_Z));
+      this.bossModel.group.rotation.z = boss.dying ? -boss.spr.rotation : 0;
       this.bossModel.syncFromGame(
         {
           dir: boss.dir ?? (boss.spr.x < W / 2 ? 1 : -1),
@@ -4261,10 +4300,13 @@ export class Stage3D {
       if (c.collected) continue;
       let mesh = this.coinMap.get(c);
       if (!mesh) {
-        if (c.isBeetle) {
+        if ((c as any).isGoldenBeetle) {
+          mesh = new Scarab3D().group;
+          mesh.scale.setScalar(0.36);
+        } else if (c.isBeetle) {
           mesh = buildOrchidMoth3D();
           mesh.scale.setScalar(1.0);
-        } else if (c.isPearl && c.value >= 200) {
+        } else if (c.isNectar || (c.isPearl && c.value >= 200)) {
           mesh = buildSunAmber3D();
           mesh.scale.setScalar(0.95);
         } else if (c.isPearl) {

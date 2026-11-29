@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export type FrogAction = 'idle' | 'crouch' | 'leap' | 'tongue';
+export type FrogAction = 'idle' | 'crouch' | 'leap' | 'land' | 'tongue';
 
 export interface FrogPalette {
   body: number;
@@ -246,7 +246,10 @@ export class Frog3D {
     }
 
     const targetRotY = this.facing > 0 ? 0 : Math.PI;
-    this.root.rotation.y += (targetRotY - this.root.rotation.y) * Math.min(1, dt * 16);
+    let yawDiff = targetRotY - this.root.rotation.y;
+    while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+    while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+    this.root.rotation.y += yawDiff * Math.min(1, dt * 16);
 
     const t = this.animT;
     const state = opts.frogState ?? 'idle';
@@ -280,56 +283,72 @@ export class Frog3D {
       this.bodyGroup.position.y = -0.06;
       this.bodyGroup.scale.set(1.16, 0.72, 1.14);
       this.bodyGroup.rotation.z = 0.18;
-      this.hindLeftThigh.rotation.z = -0.15;
-      this.hindRightThigh.rotation.z = -0.15;
-      this.hindLeftShin.rotation.z = 0.25;
-      this.hindRightShin.rotation.z = 0.25;
+      this.hindLeftThigh.rotation.z = 0.22;
+      this.hindRightThigh.rotation.z = 0.22;
+      this.hindLeftShin.rotation.z = -0.18;
+      this.hindRightShin.rotation.z = -0.18;
       this.frontLeftLeg.rotation.z = -0.25;
       this.frontRightLeg.rotation.z = -0.25;
       this.throatSac.scale.set(1.15, 0.8, 1.15);
     } else if (state === 'leap') {
       this.tongueGroup.visible = false;
       this.headGroup.rotation.z = 0;
-      // Mid-air canopy spring! Legs kick straight out behind!
-      const pitch = THREE.MathUtils.clamp(-vy * 0.0014, -0.55, 0.65);
+      // Mid-air canopy spring! Legs kick straight out behind (-X)!
+      const pitch = THREE.MathUtils.clamp(-vy * 0.0014, -0.55, 0.62);
       this.bodyGroup.position.y = 0.05;
-      this.bodyGroup.scale.set(1.18, 0.88, 0.92);
+      this.bodyGroup.scale.set(1.18, 0.86, 0.92);
       this.bodyGroup.rotation.z = pitch;
 
-      // Kick hind legs backward
-      this.hindLeftThigh.rotation.z = -1.25;
-      this.hindRightThigh.rotation.z = -1.25;
-      this.hindLeftShin.rotation.z = -0.85;
-      this.hindRightShin.rotation.z = -0.85;
+      // Swing thigh +146° & unfold knee +152° so thighs, shins, and webbed feet stretch straight back (-X)!
+      this.hindLeftThigh.rotation.z = 2.55;
+      this.hindRightThigh.rotation.z = 2.55;
+      this.hindLeftShin.rotation.z = 2.65;
+      this.hindRightShin.rotation.z = 2.65;
 
-      // Front arms reach forward for headbutt/landing
-      this.frontLeftLeg.rotation.z = 0.75;
-      this.frontRightLeg.rotation.z = 0.75;
+      // Front arms reach forward for landing
+      this.frontLeftLeg.rotation.z = 0.78;
+      this.frontRightLeg.rotation.z = 0.78;
       this.throatSac.scale.set(0.9, 0.65, 0.95);
+    } else if (state === 'land') {
+      this.tongueGroup.visible = false;
+      this.headGroup.rotation.z = -0.04;
+      // Cushioned impact squash on branch/ground touchdown
+      this.bodyGroup.position.y = -0.055;
+      this.bodyGroup.scale.set(1.18, 0.75, 1.16);
+      this.bodyGroup.rotation.z = -0.06;
+      this.hindLeftThigh.rotation.z = 0.18;
+      this.hindRightThigh.rotation.z = 0.18;
+      this.hindLeftShin.rotation.z = -0.14;
+      this.hindRightShin.rotation.z = -0.14;
+      this.frontLeftLeg.rotation.z = -0.2;
+      this.frontRightLeg.rotation.z = -0.2;
+      this.throatSac.scale.set(1.12, 0.78, 1.12);
     } else {
       this.tongueGroup.visible = false;
       this.headGroup.rotation.z = 0;
-      // Idle croaking, throat-sac breathing, and lively little spring bounces
-      const pulse = 0.5 + 0.5 * Math.sin(t * 4.2);
-      const hopPhase = (t * 1.15) % 1;
-      const hopArc = hopPhase < 0.45 ? Math.sin((hopPhase / 0.45) * Math.PI) : 0;
-      const crouchAnticipation = hopPhase > 0.85 ? (hopPhase - 0.85) / 0.15 : 0;
-      this.bodyGroup.position.y = hopArc * 0.14 - crouchAnticipation * 0.025 + pulse * 0.012;
+      // Grounded idle perch: planted feet, calm breathing, and periodic vocal throat-sac croak (no nonstop bouncing in place!)
+      const breath = Math.sin(t * 3.0);
+      const croakWave = Math.max(0, Math.sin(t * 1.9) - 0.52) / 0.48;
+      this.bodyGroup.position.y = 0;
       this.bodyGroup.scale.set(
-        1 + crouchAnticipation * 0.08 - hopArc * 0.06,
-        1 + pulse * 0.04 + hopArc * 0.1 - crouchAnticipation * 0.1,
-        1 + crouchAnticipation * 0.06
+        1 + breath * 0.022,
+        1 - breath * 0.018 + croakWave * 0.03,
+        1 + breath * 0.025
       );
-      this.bodyGroup.rotation.z = Math.sin(t * 2.1) * 0.03 + hopArc * 0.12;
+      this.bodyGroup.rotation.z = 0.04 + croakWave * 0.05;
 
-      this.throatSac.scale.set(1.0 + pulse * 0.38, 0.75 + pulse * 0.45, 1.05 + pulse * 0.35);
+      this.throatSac.scale.set(
+        1.0 + breath * 0.06 + croakWave * 0.48,
+        0.75 + breath * 0.05 + croakWave * 0.52,
+        1.05 + breath * 0.06 + croakWave * 0.42
+      );
 
-      this.hindLeftThigh.rotation.z = -hopArc * 0.45;
-      this.hindRightThigh.rotation.z = -hopArc * 0.45;
-      this.hindLeftShin.rotation.z = -hopArc * 0.35;
-      this.hindRightShin.rotation.z = -hopArc * 0.35;
-      this.frontLeftLeg.rotation.z = hopArc * 0.25;
-      this.frontRightLeg.rotation.z = hopArc * 0.25;
+      this.hindLeftThigh.rotation.z = 0;
+      this.hindRightThigh.rotation.z = 0;
+      this.hindLeftShin.rotation.z = 0;
+      this.hindRightShin.rotation.z = 0;
+      this.frontLeftLeg.rotation.z = 0;
+      this.frontRightLeg.rotation.z = 0;
     }
   }
 }

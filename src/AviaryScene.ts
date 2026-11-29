@@ -276,6 +276,8 @@ export class Bird {
   spot?: Spot;
   parent?: Bird;
   phase = Math.random() * 10;
+  hungerBubble?: Phaser.GameObjects.Graphics;
+  hungerTier?: 'white' | 'yellow' | 'red';
 
   // Knockdown & solid collision bump physics
   tumbleVx = 0;
@@ -397,23 +399,40 @@ export class Bird {
       sparrow: 'Orlando, Fla.',
       canary: 'Canary Islands',
       mama: 'Blossom Sanctuary',
+      forest_falcon: 'Emerald Rainforest',
+      mantis: 'Orchid Conservatory',
+      chameleon: 'Madagascar Canopy',
+      horned_frog: 'Amazonian Basin',
+      tree_monitor: 'Papua Cloud Forest',
+      tree_creeper: 'Redwood Hollows',
+      toucan: 'Costa Rica Treetops',
       piranha_finch: 'Alpine Cliff Peaks',
-      phoenix: 'Volcanic Mystic Peak',
       owl: 'Sherwood Forest',
+      infiltrator: 'Definitely A Nest',
+      phoenix: 'Volcanic Mystic Peak',
     };
     this.hometown = hometowns[this.species.key] ?? 'Canopy Aviary';
-    this.purchaseDate = 'OCT 25, 2026';
-    const states = ['TOTALLY STOKED', 'HAPPY & CHIRPY', 'FEELING REGAL', 'CONTENT', 'DREAMING OF SEEDS', 'CURIOUS EXPLORER'];
+    const nowDate = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).toUpperCase();
+    this.purchaseDate = nowDate;
+    const states = ['TOTALLY STOKED', 'FEELING REGAL', 'CONTENT', 'CURIOUS EXPLORER', 'VIBING IN THE CANOPY'];
     this.mentalState = states[Math.floor(Math.random() * states.length)];
     const notes: Record<string, string> = {
       sparrow: 'LIKES ENTOMOLOGY, WINDOW TINTING, AND SINGING.',
       canary: 'CAN SING THE ENTIRE FIRST MOVEMENT OF BEETHOVEN’S 5TH.',
       mama: 'LOVES WEAVING COMPACT TWIG NESTS AND TEACHING FLEDGLINGS.',
+      forest_falcon: 'AGILE CANOPY RAPTOR. HUNTS FEEDER CHICKS AND FLUSHES BEETLES.',
+      mantis: 'PRACTICES MARTIAL ARTS ON LEAVES. DROPS PRIZED ORCHID MOTHS.',
+      chameleon: 'CAN LOOK TWO DIRECTIONS AT ONCE WHILE SNATCHING ORCHID MOTHS.',
+      horned_frog: 'PATIENT AMBUSH RIBBITER. SNAPS UP CHICKS WITH A STICKY TONGUE.',
+      tree_monitor: 'ARBOREAL SPRINTER THAT SHAKES GOLDEN TREE BEETLES FROM BARK.',
+      tree_creeper: 'METICULOUS BARK INSPECTOR. NEVER MISSES A HIDDEN TREE GRUB.',
+      toucan: 'JUGGLES GOLDEN TREE BEETLES MID-AIR AND DROPS FOREST PEARLS.',
       piranha_finch: 'DIVES AT 240 MPH. PREFERS FRESH FEEDER CHICKS OVER SEEDS.',
+      owl: 'HAS READ ENCYCLOPEDIA BRITANNICA TWICE. APEX NIGHT HUNTER.',
+      infiltrator: 'PURRS LOUDLY WHEN HAPPY. INSISTS IT IS A NORMAL SONGBIRD.',
       phoenix: 'IMMORTAL GLOW. REFUSES TO SLEEP IN COLD ROOMS.',
-      owl: 'HAS READ ENCYCLOPEDIA BRITANNICA TWICE.',
     };
-    this.additionalNotes = notes[this.species.key] ?? 'LOVES BIRD SEED AND SOARING.';
+    this.additionalNotes = notes[this.species.key] ?? this.species.desc.toUpperCase();
 
     this.turnFromDir = this.dir;
     this.turnToDir = this.dir;
@@ -1233,17 +1252,23 @@ export class Bird {
       }
     }
     const inCombat = this.scene.predators.some((p) => !p.dying && p.kind !== 'glutton');
+    if (inCombat && this.hungerBubble) {
+      this.hungerBubble.setVisible(false);
+    }
     if (!inCombat) {
-      if (this.scene.testSandbox && !this.scene.testHunger) {
+      if ((this.scene.testSandbox && !this.scene.testHunger) || this.isFeeder) {
         this.fullness = 100;
       } else {
         const baseHunger = this.isBreeder ? 4.0 : this.stage === 0 ? 5.2 : 4.4;
         const cricketBonus = this.scene.hasCompanion('cricket') ? 1 / 1.3 : 1;
-        const hungerRate = baseHunger * this.metabolism * cricketBonus;
+        const tutMult =
+          this.scene.level === 1 && !this.scene.sandbox && !this.scene.challengeId && !this.scene.roguelike ? 0.65 : 1;
+        const hungerRate = baseHunger * this.metabolism * cricketBonus * tutMult;
         this.fullness = Math.max(0, this.fullness - hungerRate * dt);
       }
       if (this.fullness <= 0) {
         this.sick = 1;
+        this.hungerBubble?.setVisible(false);
         // In Insaniquarium, reaching 0 fullness after ~10s of being green causes starvation death!
         // In the aviary, farm chicks from Mama Dove can starve to death if still a baby!
         const canDie = !this.scene.sandbox || this.isFeeder || (this.isMamaSpawn && this.stage === 0);
@@ -1253,6 +1278,38 @@ export class Bird {
         }
       } else {
         this.sick = 0;
+        if (!this.hidden && this.fullness < 55) {
+          const tier: 'white' | 'yellow' | 'red' =
+            this.fullness < 18 ? 'red' : this.fullness < 36 ? 'yellow' : 'white';
+          if (!this.hungerBubble) {
+            this.hungerBubble = this.scene.add.graphics().setDepth(22);
+          }
+          if (this.hungerTier !== tier) {
+            this.hungerTier = tier;
+            const fillCol = tier === 'red' ? 0xef4444 : tier === 'yellow' ? 0xfacc15 : 0xffffff;
+            const strokeCol = tier === 'red' ? 0x450a0a : tier === 'yellow' ? 0x422006 : 0x0f172a;
+            const g = this.hungerBubble;
+            g.clear();
+            g.lineStyle(2.2, strokeCol, 0.95);
+            g.fillStyle(fillCol, 1);
+            g.beginPath();
+            g.moveTo(0, 6);
+            g.lineTo(-8, -6);
+            g.lineTo(0, -2.2);
+            g.lineTo(8, -6);
+            g.closePath();
+            g.fillPath();
+            g.strokePath();
+          }
+          this.hungerBubble.setVisible(true);
+          const bobSpd = tier === 'red' ? 0.018 : tier === 'yellow' ? 0.011 : 0.006;
+          const bobAmp = tier === 'red' ? 4.2 : tier === 'yellow' ? 3.2 : 2.2;
+          const sc = tier === 'red' ? 1.18 + Math.sin(t * 0.02) * 0.1 : tier === 'yellow' ? 1.08 : 0.98;
+          this.hungerBubble.setScale(sc);
+          this.hungerBubble.setPosition(this.spr.x, this.spr.y - 28 * this.scale + Math.sin(t * bobSpd + this.phase) * bobAmp);
+        } else if (this.hungerBubble) {
+          this.hungerBubble.setVisible(false);
+        }
         if (this.fullness < 50) {
           if (!this.wasHungry) {
             playHungryChirpSound();
@@ -1399,8 +1456,10 @@ export class Bird {
       return;
     }
 
-    const hungry = this.fullness < 65;
     const isHunter = this.species.behavior === 'carnivore' || this.species.behavior === 'apex';
+    const isSpecialPredator =
+      isHunter || this.species.key === 'chameleon' || this.species.key === 'toucan';
+    const hungry = this.fullness < (isSpecialPredator ? 55 : 65);
     if (this.state !== 'tumble' && this.state !== 'shakeOff' && hungry && this.state !== 'seek') {
       if (isHunter) {
         const prey = this.scene.nearestPrey(this.spr.x, this.spr.y, this);
@@ -1409,26 +1468,38 @@ export class Bird {
           this.state = 'seek';
         }
       } else if (this.species.key === 'chameleon') {
-        const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+        const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y, true);
         if (beetle) {
           this.leaveSpot();
           this.state = 'seek';
         }
       } else if (this.species.key === 'toucan') {
-        const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y);
-        if (beetle || (this.fullness < 35 && this.scene.foods.some((f) => !f.eaten && f.units >= 3))) {
+        const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y, false);
+        if (beetle || (this.fullness < 35 && this.scene.foods.some((f) => !f.eaten && f.units >= 3 && !f.isCinderAcorn && !(f as any).isSolarSpark))) {
           this.leaveSpot();
           this.state = 'seek';
         }
-      } else if (this.scene.foods.some((f) => !f.eaten && (this.species.behavior !== 'gourmet' || f.units >= 3))) {
+      } else if (this.scene.nearestFood(this.spr.x, this.spr.y, this.species.behavior === 'gourmet', this.species.key === 'phoenix')) {
         this.leaveSpot();
         this.state = 'seek';
       }
     }
 
     let flying = true;
-    switch (this.state) {
+    if (
+      this.species.key === 'horned_frog' &&
+      this.state !== 'tumble' &&
+      this.state !== 'shakeOff' &&
+      this.state !== 'tangled'
+    ) {
+      flying = this.updateHornedFrog(dt, hungry);
+    } else switch (this.state) {
       case 'seek': {
+        if (!hungry) {
+          this.state = 'wander';
+          this.pause = 0.5;
+          break;
+        }
         if (isHunter) {
           const prey = this.scene.nearestPrey(this.spr.x, this.spr.y, this);
           if (prey) {
@@ -1451,7 +1522,7 @@ export class Bird {
           if (this.updateChameleonTongue(dt)) {
             break;
           }
-          const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+          const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y, true);
           if (beetle) {
             this.dir = beetle.img.x >= this.spr.x ? 1 : -1;
             // Whip-fast long-range tongue snipe from anywhere on the tree!
@@ -1469,7 +1540,7 @@ export class Bird {
           break;
         }
         if (this.species.key === 'toucan') {
-          const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+          const beetle = this.scene.nearestBeetle(this.spr.x, this.spr.y, false);
           if (beetle) {
             const isDescending = beetle.img.y > this.spr.y + 25;
             const seekSpeed = isDescending ? 280 : 210;
@@ -1483,7 +1554,7 @@ export class Bird {
           }
           // Toucan fallback to gourmet berries if starving and no beetles around
           if (this.fullness < 35) {
-            const f = this.scene.nearestFood(this.spr.x, this.spr.y, true);
+            const f = this.scene.nearestFood(this.spr.x, this.spr.y, true, false);
             if (f) {
               const reached = this.moveTo(f.img.x, f.img.y - 10 * this.scale, 200, dt);
               if (reached || Phaser.Math.Distance.Between(this.spr.x, this.spr.y, f.img.x, f.img.y) < 34) {
@@ -1503,7 +1574,7 @@ export class Bird {
           this.pause = 0.5;
           break;
         }
-        const f = this.scene.nearestFood(this.spr.x, this.spr.y, this.species.behavior === 'gourmet');
+        const f = this.scene.nearestFood(this.spr.x, this.spr.y, this.species.behavior === 'gourmet', this.species.key === 'phoenix');
         if (!f || !hungry) {
           this.state = 'wander';
           this.pause = 0.3;
@@ -1730,8 +1801,8 @@ export class Bird {
           if (this.updateChameleonTongue(dt)) {
             break;
           }
-          if ((this.fullness < 92 || this.scene.testSandbox) && this.pause > 0) {
-            const moth = this.scene.nearestBeetle(this.spr.x, this.spr.y);
+          if ((this.fullness < 55 || this.scene.testSandbox) && this.pause > 0) {
+            const moth = this.scene.nearestBeetle(this.spr.x, this.spr.y, true);
             if (moth) {
               this.chamTongueTarget = moth;
               this.chamTongueTimer = 0.001;
@@ -2130,6 +2201,196 @@ export class Bird {
         this.scene.dropCoin(this.spr.x, this.spr.y + 20 * this.scale, Math.round(base * this.species.coinMultiplier));
       }
     }
+  }
+
+  /** Physics-driven parabolic frog hopping & 3D sticky-tongue ambush for Horned Canopy Frog (never hovers or glides like a bird!). */
+  private updateHornedFrog(dt: number, hungry: boolean): boolean {
+    const anySelf = this as any;
+    this.spr.rotation = 0;
+    this.flip.rotation = 0;
+
+    // Initialize perch on first tick so the frog doesn't hang in empty mid-air
+    if (anySelf.hfInit === undefined) {
+      anySelf.hfInit = true;
+      anySelf.hfState = 'leap';
+      anySelf.hfStartX = this.spr.x;
+      anySelf.hfStartY = this.spr.y;
+      const initTarget = this.pickFrogPerch(this.spr.x, this.spr.y, undefined);
+      anySelf.hfEndX = initTarget.x;
+      anySelf.hfEndY = initTarget.y;
+      anySelf.hfArcH = Math.max(24, Math.min(75, Math.abs(initTarget.x - this.spr.x) * 0.24));
+      anySelf.hfDur = 0.42;
+      anySelf.hfT = 0;
+      anySelf.hfWait = 2.0 + Math.random() * 2.0;
+      this.dir = initTarget.x >= this.spr.x ? 1 : -1;
+    }
+
+    const st: string = anySelf.hfState ?? 'idle';
+
+    // 1. Active 3D Sticky-Tongue Strike
+    if (st === 'tongue') {
+      const prey: Bird | undefined = anySelf.hfPrey;
+      if (!prey || prey.dead || !hungry) {
+        anySelf.hfState = 'idle';
+        anySelf.hfTongueExt = 0;
+        anySelf.hfPrey = undefined;
+        anySelf.hfWait = 1.2;
+        return false;
+      }
+      anySelf.hfT += dt;
+      const extDur = 0.18;
+      const reelDur = 0.18;
+      const mouthX = this.spr.x + this.dir * 22;
+      const mouthY = this.spr.y + 4;
+      if (anySelf.hfT <= extDur) {
+        const p = Phaser.Math.Clamp(anySelf.hfT / extDur, 0, 1);
+        anySelf.hfTongueExt = Phaser.Math.Easing.Back.Out(p);
+        anySelf.hfTongueTx = prey.spr.x;
+        anySelf.hfTongueTy = prey.spr.y;
+      } else if (anySelf.hfT <= extDur + reelDur) {
+        const p = Phaser.Math.Clamp((anySelf.hfT - extDur) / reelDur, 0, 1);
+        const ease = Phaser.Math.Easing.Quadratic.In(p);
+        anySelf.hfTongueExt = 1 - ease;
+        prey.spr.x = Phaser.Math.Linear(anySelf.hfCatchX ?? prey.spr.x, mouthX, ease);
+        prey.spr.y = Phaser.Math.Linear(anySelf.hfCatchY ?? prey.spr.y, mouthY, ease);
+        anySelf.hfTongueTx = prey.spr.x;
+        anySelf.hfTongueTy = prey.spr.y;
+      } else {
+        anySelf.hfTongueExt = 0;
+        this.scene.eatPrey(this, prey);
+        anySelf.hfPrey = undefined;
+        anySelf.hfState = 'land';
+        anySelf.hfT = 0;
+        anySelf.hfWait = 2.4 + Math.random() * 1.8;
+      }
+      return false;
+    }
+
+    // 2. Coiled Crouch Before Jump
+    if (st === 'crouch') {
+      anySelf.hfT += dt;
+      if (anySelf.hfT >= 0.13) {
+        anySelf.hfState = 'leap';
+        anySelf.hfT = 0;
+      }
+      return false;
+    }
+
+    // 3. Ballistic Parabolic Leap (constant horizontal speed + true gravity arc!)
+    if (st === 'leap') {
+      anySelf.hfT += dt;
+      const dur = Math.max(0.28, anySelf.hfDur ?? 0.42);
+      const u = Math.min(1, anySelf.hfT / dur);
+      const x0 = anySelf.hfStartX ?? this.spr.x;
+      const y0 = anySelf.hfStartY ?? this.spr.y;
+      const x1 = anySelf.hfEndX ?? x0;
+      const y1 = anySelf.hfEndY ?? y0;
+      const arcH = anySelf.hfArcH ?? 64;
+
+      this.spr.x = Phaser.Math.Linear(x0, x1, u);
+      this.spr.y = Phaser.Math.Linear(y0, y1, u) - 4 * arcH * u * (1 - u);
+
+      if (u >= 1) {
+        this.spr.x = x1;
+        this.spr.y = y1;
+        this.scene.burst(x1, y1 + 10, y1 >= 585 ? 0x86efac : 0x4ade80, 4);
+        anySelf.hfState = 'land';
+        anySelf.hfT = 0;
+      }
+      return true;
+    }
+
+    // 4. Cushioned Landing Squash
+    if (st === 'land') {
+      anySelf.hfT += dt;
+      if (anySelf.hfT >= 0.13) {
+        anySelf.hfState = 'idle';
+        anySelf.hfT = 0;
+      }
+      return false;
+    }
+
+    // 5. Grounded / Perched Idle: Ambush nearby chick with sticky tongue, or hop to a new perch periodically!
+    if (hungry) {
+      const prey = this.scene.nearestPrey(this.spr.x, this.spr.y, this);
+      if (prey) {
+        const dist = Phaser.Math.Distance.Between(this.spr.x, this.spr.y, prey.spr.x, prey.spr.y);
+        if (dist <= 265) {
+          this.leaveSpot();
+          this.dir = prey.spr.x >= this.spr.x ? 1 : -1;
+          anySelf.hfPrey = prey;
+          anySelf.hfCatchX = prey.spr.x;
+          anySelf.hfCatchY = prey.spr.y;
+          anySelf.hfTongueTx = prey.spr.x;
+          anySelf.hfTongueTy = prey.spr.y;
+          anySelf.hfTongueExt = 0.05;
+          anySelf.hfState = 'tongue';
+          anySelf.hfT = 0;
+          return false;
+        }
+        // Prey is far away -> immediately hop to a closer branch/ground spot!
+        anySelf.hfWait = Math.min(anySelf.hfWait ?? 0, 0.12);
+      }
+    }
+
+    anySelf.hfWait = (anySelf.hfWait ?? 2.5) - dt;
+    if (anySelf.hfWait <= 0) {
+      const prey = hungry ? this.scene.nearestPrey(this.spr.x, this.spr.y, this) : undefined;
+      const next = this.pickFrogPerch(this.spr.x, this.spr.y, prey);
+      this.leaveSpot();
+      if (next.spot) {
+        next.spot.bird = this;
+        this.spot = next.spot;
+      }
+      const dx = next.x - this.spr.x;
+      const dy = next.y - this.spr.y;
+      const jumpDist = Math.hypot(dx, dy);
+      this.dir = dx >= 0 ? 1 : -1;
+      anySelf.hfStartX = this.spr.x;
+      anySelf.hfStartY = this.spr.y;
+      anySelf.hfEndX = next.x;
+      anySelf.hfEndY = next.y;
+      anySelf.hfArcH = Phaser.Math.Clamp(42 + jumpDist * 0.24 + Math.max(0, -dy) * 0.25, 42, 115);
+      anySelf.hfDur = Phaser.Math.Clamp(0.32 + jumpDist / 720, 0.32, 0.54);
+      anySelf.hfState = 'crouch';
+      anySelf.hfT = 0;
+      anySelf.hfWait = (hungry ? 0.65 : 2.3) + Math.random() * (hungry ? 0.6 : 2.2);
+    }
+    return false;
+  }
+
+  private pickFrogPerch(curX: number, curY: number, towardPrey?: Bird): { x: number; y: number; spot?: Spot } {
+    const candidates: { x: number; y: number; spot?: Spot }[] = [];
+    for (const s of this.scene.spots) {
+      if (!s.nest && (!s.bird || s.bird === this) && !s.reserved) {
+        candidates.push({ x: s.x, y: s.y - this.footOffset(s), spot: s });
+      }
+    }
+    // Add a couple of mossy ground pads beneath the trees
+    for (let g = 0; g < 4; g++) {
+      const gx = Phaser.Math.Clamp(
+        (towardPrey ? towardPrey.spr.x : curX) + Phaser.Math.Between(-170, 170),
+        120,
+        W - 120
+      );
+      candidates.push({ x: gx, y: 596 });
+    }
+    const reachable = candidates.filter((c) => {
+      const d = Math.hypot(c.x - curX, c.y - curY);
+      return d > 45 && d < 320;
+    });
+    const pool = reachable.length > 0 ? reachable : candidates;
+    if (towardPrey && pool.length > 0) {
+      pool.sort(
+        (a, b) =>
+          Math.hypot(a.x - towardPrey.spr.x, a.y - towardPrey.spr.y) -
+          Math.hypot(b.x - towardPrey.spr.x, b.y - towardPrey.spr.y)
+      );
+      return pool[0];
+    }
+    return pool.length > 0
+      ? Phaser.Utils.Array.GetRandom(pool)
+      : { x: Phaser.Math.Clamp(curX + Phaser.Math.Between(-120, 120), 120, W - 120), y: 596 };
   }
 
   private chooseNext() {
@@ -8271,25 +8532,33 @@ export class Pet {
                     duration: 120,
                     ease: 'Quad.easeIn',
                     onComplete: () => {
+                      // Smooth ballistic descent back to perch + cushioned landing squash
                       anySelf.frogTongueExt = 0;
                       anySelf.frogState = 'leap';
+                      const fallStartX = this.img.x;
+                      const fallStartY = this.img.y;
                       const landX = Phaser.Math.Clamp(jumpX + dir * 35, 110, W - 110);
                       const landY = perchY;
-                      this.scene.tweens.add({
-                        targets: this.img,
-                        x: landX,
-                        y: landY,
-                        scaleY: this.baseScaleY,
-                        scaleX: this.baseScaleX,
-                        duration: 210,
-                        ease: 'Quad.easeIn',
+                      this.scene.tweens.addCounter({
+                        from: 0,
+                        to: 1,
+                        duration: 220,
+                        onUpdate: (tw) => {
+                          const u = tw.getValue() ?? 0;
+                          this.img.x = Phaser.Math.Linear(fallStartX, landX, u);
+                          this.img.y = Phaser.Math.Linear(fallStartY, landY, u * u);
+                        },
                         onComplete: () => {
+                          this.img.x = landX;
                           this.img.y = landY;
                           anySelf.frogPerchY = landY;
                           this.img.setScale(this.baseScaleX, this.baseScaleY);
                           this.scene.burst(this.img.x, landY, 0x86efac, 4);
-                          anySelf.frogState = 'idle';
-                          anySelf.frogBusy = false;
+                          anySelf.frogState = 'land';
+                          this.scene.time.delayedCall(115, () => {
+                            anySelf.frogState = 'idle';
+                            anySelf.frogBusy = false;
+                          });
                         },
                       });
                     },
@@ -8307,70 +8576,60 @@ export class Pet {
       this.img.scaleX = this.baseScaleX * (1 + Math.sin(t * 0.008) * 0.04);
       this.img.scaleY = this.baseScaleY * (1 + Math.sin(t * 0.008) * 0.06);
     } else {
-      // Idle periodic hop: climb onto nearby tree branches or hop along the mossy ground!
+      // Idle periodic hop: smooth parabolic arc onto nearby tree branches or mossy ground!
       this.pause = 2.4 + Math.random() * 2.2;
       anySelf.frogBusy = true;
       const branchSpots = (this.scene.spots ?? []).filter(
-        (s) => s.y >= 160 && s.y <= this.baseY - 40 && Math.hypot(s.x - this.img.x, s.y - perchY) < 280
+        (s) => !s.nest && s.y >= 160 && s.y <= this.baseY - 40 && Math.hypot(s.x - this.img.x, s.y - perchY) < 280
       );
       let hopX = Phaser.Math.Clamp(
-        this.img.x + Phaser.Math.Between(65, 130) * (Math.random() < 0.5 ? -1 : 1),
+        this.img.x + Phaser.Math.Between(65, 140) * (Math.random() < 0.5 ? -1 : 1),
         120,
         W - 120
       );
       let hopY = this.baseY;
       if (branchSpots.length > 0 && (perchY >= this.baseY - 10 ? Math.random() < 0.65 : Math.random() < 0.72)) {
         const pick = branchSpots[Math.floor(Math.random() * branchSpots.length)];
-        hopX = pick.x + Phaser.Math.Between(-18, 18);
+        hopX = pick.x + Phaser.Math.Between(-12, 12);
         hopY = pick.y - 6;
       } else if (perchY < this.baseY - 10) {
-        // Hop back down toward the mossy ground
         hopX = Phaser.Math.Clamp(this.img.x + Phaser.Math.Between(-120, 120), 120, W - 120);
         hopY = this.baseY;
       }
-      const hopDir = hopX < this.img.x ? -1 : 1;
+      const startX = this.img.x;
+      const startY = this.img.y;
+      const hopDist = Math.hypot(hopX - startX, hopY - startY);
+      const hopDir = hopX < startX ? -1 : 1;
+      const arcH = Phaser.Math.Clamp(42 + hopDist * 0.22 + Math.max(0, startY - hopY) * 0.22, 42, 105);
+      const leapDur = Math.round(Phaser.Math.Clamp(320 + hopDist * 0.65, 320, 480));
+
       anySelf.frogDir = hopDir;
       anySelf.frogState = 'crouch';
       this.img.setFlipX(hopDir < 0);
-      this.scene.tweens.add({
-        targets: this.img,
-        scaleY: this.baseScaleY * 0.65,
-        scaleX: this.baseScaleX * 1.25,
-        duration: 100,
-        yoyo: true,
-        onComplete: () => {
-          anySelf.frogState = 'leap';
-          const midX = (this.img.x + hopX) * 0.5;
-          const midY = Math.min(perchY, hopY) - 48;
-          this.scene.tweens.add({
-            targets: this.img,
-            x: midX,
-            y: midY,
-            scaleY: this.baseScaleY * 1.25,
-            scaleX: this.baseScaleX * 0.8,
-            duration: 180,
-            ease: 'Quad.easeOut',
-            onComplete: () => {
-              this.scene.tweens.add({
-                targets: this.img,
-                x: hopX,
-                y: hopY,
-                scaleY: this.baseScaleY,
-                scaleX: this.baseScaleX,
-                duration: 180,
-                ease: 'Quad.easeIn',
-                onComplete: () => {
-                  this.img.y = hopY;
-                  anySelf.frogPerchY = hopY;
-                  this.img.setScale(this.baseScaleX, this.baseScaleY);
-                  this.scene.burst(this.img.x, hopY, 0x86efac, 3);
-                  anySelf.frogState = 'idle';
-                  anySelf.frogBusy = false;
-                },
-              });
-            },
-          });
-        },
+      this.scene.time.delayedCall(125, () => {
+        anySelf.frogState = 'leap';
+        this.scene.tweens.addCounter({
+          from: 0,
+          to: 1,
+          duration: leapDur,
+          onUpdate: (tw) => {
+            const u = tw.getValue() ?? 0;
+            this.img.x = Phaser.Math.Linear(startX, hopX, u);
+            this.img.y = Phaser.Math.Linear(startY, hopY, u) - 4 * arcH * u * (1 - u);
+          },
+          onComplete: () => {
+            this.img.x = hopX;
+            this.img.y = hopY;
+            anySelf.frogPerchY = hopY;
+            this.img.setScale(this.baseScaleX, this.baseScaleY);
+            this.scene.burst(hopX, hopY, 0x86efac, 4);
+            anySelf.frogState = 'land';
+            this.scene.time.delayedCall(115, () => {
+              anySelf.frogState = 'idle';
+              anySelf.frogBusy = false;
+            });
+          },
+        });
       });
     }
   }
@@ -9538,8 +9797,8 @@ export class SugarGlider {
     // Sugar Glider consumes sweet amber nectar to produce blazing cinder acorns
     this.fullness = Math.max(0, this.fullness - dt * 2.8);
 
-    // When hungry, actively lock onto Amber Nectar dropped by Ember Shrike
-    if (this.fullness < 85) {
+    // Only seek Amber Nectar when actually hungry!
+    if (this.fullness < 55) {
       const nectar = this.scene.nearestNectar(this.spr.x, this.spr.y);
       if (nectar && !nectar.collected) {
         this.seekingNectar = nectar;
@@ -9664,6 +9923,7 @@ export class CinderGecko {
   stateTimer = 2.0;
   huntTimer = 1.5;
   strikeTimer = 0;
+  fullness = 75;
   targetChick?: Bird;
   chewingTimer = 0;
   pathQueue: { x: number; y: number }[] = [];
@@ -9784,6 +10044,7 @@ export class CinderGecko {
     let bd = 280; // Extended tongue strike range!
     for (const b of this.scene.birds) {
       if (b.dead || b.stage !== 0 || b.isBreeder) continue;
+      if (this.scene.sandbox && !b.isFeeder && !b.isMamaSpawn) continue;
       const dx = b.spr.x - this.spr.x;
       const dy = b.spr.y - this.spr.y;
       // Require forward line-of-sight cone (unless practically right in front of snout)
@@ -9806,9 +10067,11 @@ export class CinderGecko {
       return;
     }
 
-    // Scan for baby chicks to hunt with tongue
+    this.fullness = Math.max(0, this.fullness - dt * 4.4);
+
+    // Scan for baby chicks to hunt with tongue ONLY when hungry (fullness < 55)
     this.huntTimer -= dt;
-    if (this.state !== 'strike' && this.huntTimer <= 0) {
+    if (this.state !== 'strike' && this.huntTimer <= 0 && this.fullness < 55) {
       this.huntTimer = 1.2;
       const chick = this.findNearbyChick();
       if (chick) {
@@ -9872,6 +10135,7 @@ export class CinderGecko {
         // Chomp! Devoured!
         this.tongueGfx.clear();
         this.scene.killBird(chick, 'eaten');
+        this.fullness = 100;
         this.targetChick = undefined;
         this.state = 'perch';
         this.stateTimer = 2.0;
@@ -10060,6 +10324,25 @@ interface SceneData {
 export class AviaryScene extends Phaser.Scene {
   static suspendedGame?: SuspendedGameInfo;
   gamePaused = false;
+  private tutSeen = new Set<string>();
+  private tutorialSkipped = false;
+  private tutCooldown = 0;
+  private stagePlayTime = 0;
+  private bankBox?: Phaser.GameObjects.Container;
+  private victoryShowcase3D?: PetShowcase3D;
+  private activeTutorial?: {
+    id: string;
+    focusX: number;
+    focusY: number;
+    zoom: number;
+    color: number;
+    targetCoin?: Coin;
+    targetPred?: Predator;
+    targetShopTitle?: string;
+    ringGfx: Phaser.GameObjects.Graphics;
+    card: Phaser.GameObjects.Container;
+    pulseT: number;
+  };
   private pauseModalContainer?: Phaser.GameObjects.Container;
   public currentLayout!: LevelLayoutDef;
   public levelDesigner!: LevelDesigner;
@@ -10147,6 +10430,9 @@ export class AviaryScene extends Phaser.Scene {
   private shopHabitat3D?: ShopHabitatRenderer | CompanionPlayground3D | PetShowcase3D;
   public feedMiniMenuOpen = false;
   private feedMiniMenuContainer?: Phaser.GameObjects.Container;
+  private refreshFeedMiniMenuFn?: () => void;
+  private lastFeedMenuSig = '';
+  private lastToolbarFeedSig = '';
   private gemText?: Phaser.GameObjects.Text;
   private topGemText?: Phaser.GameObjects.Text;
   private coinText?: Phaser.GameObjects.Text;
@@ -10869,6 +11155,14 @@ export class AviaryScene extends Phaser.Scene {
     this.ended = false;
     this.gamePaused = false;
     this.modal = false;
+    this.tutSeen.clear();
+    this.tutorialSkipped = false;
+    this.tutCooldown = 0;
+    this.stagePlayTime = 0;
+    this.bankBox = undefined;
+    this.victoryShowcase3D?.destroy();
+    this.victoryShowcase3D = undefined;
+    this.clearActiveTutorial(true);
 
     const save = loadSave();
     makeTextures(this);
@@ -10933,7 +11227,9 @@ export class AviaryScene extends Phaser.Scene {
         if (sb.hometown) b.hometown = sb.hometown;
         if (sb.purchaseDate) b.purchaseDate = sb.purchaseDate;
         if (sb.mentalState) b.mentalState = sb.mentalState;
-        if (sb.additionalNotes) b.additionalNotes = sb.additionalNotes;
+        if (sb.additionalNotes && sb.additionalNotes !== 'LOVES BIRD SEED AND SOARING.') {
+          b.additionalNotes = sb.additionalNotes;
+        }
         if (sb.colorVariant) b.applyColorVariant(sb.colorVariant);
         this.birds.push(b);
       });
@@ -11074,9 +11370,29 @@ export class AviaryScene extends Phaser.Scene {
     this.weaponCursorImg = this.add.image(0, 0, 'weapon_cursor_0').setDepth(9999).setVisible(false);
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      if (this.ended || this.modal || this.gamePaused || p.y >= BAR_Y || (this.feedMiniMenuOpen && p.y >= 548)) return;
+      if (this.activeTutorial) {
+        this.handleTutorialClick(p);
+        return;
+      }
+      if (this.ended || this.modal || this.gamePaused || p.y >= BAR_Y) return;
       if (this.potionMode) {
         this.usePotion(p.x, p.y);
+        return;
+      }
+
+      // Priority 0: Generous 56px coin click magnet so clicking coins NEVER wastes $5 dropping a seed!
+      let bestCoin: Coin | undefined;
+      let bestCoinDist = 56;
+      for (const c of this.coinList) {
+        if (c.collected) continue;
+        const d = Phaser.Math.Distance.Between(p.x, p.y, c.img.x, c.img.y);
+        if (d < bestCoinDist) {
+          bestCoinDist = d;
+          bestCoin = c;
+        }
+      }
+      if (bestCoin) {
+        this.collectCoin(bestCoin, p.x, p.y);
         return;
       }
 
@@ -11251,7 +11567,8 @@ export class AviaryScene extends Phaser.Scene {
         return;
       }
 
-      // 3. Peaceful Mode: Normal food dropping
+      // 3. Peaceful Mode: Normal food dropping (ignore clicks directly on the grass coin floor so missed coin clicks don't waste $5!)
+      if (p.y > 578 && !this.sandbox) return;
       if (now - this.lastAttack < 300) return;
       this.dropFood(p.x, p.y);
     });
@@ -12038,6 +12355,13 @@ export class AviaryScene extends Phaser.Scene {
     const x = startX + index * spacing;
     const btn = this.makeButton(x, 676, w, 78, () => {
       if (this.ended || this.modal) return;
+      if (
+        this.activeTutorial &&
+        this.activeTutorial.id !== 'egg_piece' &&
+        this.activeTutorial.targetShopTitle !== title
+      ) {
+        return;
+      }
       if (def.unlocked && !def.unlocked()) {
         playShopErrorSound();
         const reason = def.lockedReason ? def.lockedReason() : 'Grow your flock to unlock this item!';
@@ -12056,7 +12380,7 @@ export class AviaryScene extends Phaser.Scene {
       this.refreshUi();
     });
     const img = this.add.image(-w / 2 + 18, -3, icon);
-    const maxIconDim = totalButtons > 7 ? 26 : 30;
+    const maxIconDim = title === 'Egg' ? 40 : totalButtons > 7 ? 26 : 30;
     const natMax = Math.max(img.width || 32, img.height || 32);
     img.setScale(Math.min(iconScale, maxIconDim / natMax));
 
@@ -12177,18 +12501,20 @@ export class AviaryScene extends Phaser.Scene {
       gBox.add([gbg, gIcon, this.gemText]);
       gBox.setSize(136, 48).setInteractive({ useHandCursor: true });
       gBox.on('pointerdown', () => this.openGemModal());
+      this.bankBox = gBox;
 
       this.sandboxShops();
       return;
     }
 
     const cBox = this.add.container(85, 676).setDepth(55);
+    this.bankBox = cBox;
     const cbg = this.add.graphics();
     cbg.fillStyle(0x27170c, 0.94);
     cbg.fillRoundedRect(-68, -24, 136, 48, 14);
     cbg.lineStyle(2, 0xffa726, 0.95);
     cbg.strokeRoundedRect(-68, -24, 136, 48, 14);
-    const cIcon = this.add.image(-42, 0, 'currency_dollar').setScale(0.95);
+    const cIcon = this.add.image(-45, 0, 'feather_gold').setScale(0.84);
     this.coinText = this.add.text(-20, 0, '0', {
       fontFamily: FONT,
       fontSize: '24px',
@@ -12439,7 +12765,7 @@ export class AviaryScene extends Phaser.Scene {
 
     // Single progressive Egg Piece (Campaign only, not Time Trial or Challenge)
     if (hasEgg) {
-      this.addShop(idx++, 'Egg', 'egg', 1.0, {
+      this.addShop(idx++, 'Egg', 'egg_stage_0', 1.35, {
         cost: () => (this.challengeId === 'apex_havoc' ? 3500 : eggPieceCost(this.level, this.eggs)),
         enabled: () => this.eggs < 3,
         unlocked: () => {
@@ -12462,8 +12788,16 @@ export class AviaryScene extends Phaser.Scene {
               : !this.birds.some((b) => b.stage >= 2 || b.isBreeder));
           return {
             sub: locked ? '🔒' : this.eggs >= 3 ? 'Hatched!' : String(cost),
-            tiny: locked ? (this.level === 1 ? 'Need Fledgling' : 'Need Adult') : this.eggs >= 3 ? 'Victory!' : (this.challengeId === 'apex_havoc' ? 'Apex Egg Trophy' : `Piece ${this.eggs + 1}/3`),
-            icon: this.eggs >= 2 ? 'goldegg' : 'egg',
+            tiny: locked
+              ? this.level === 1
+                ? 'Need Fledgling'
+                : 'Need Adult'
+              : this.eggs >= 3
+              ? 'Victory!'
+              : this.challengeId === 'apex_havoc'
+              ? 'Apex Egg Trophy'
+              : `${this.eggs}/3 Filled`,
+            icon: `egg_stage_${Math.min(3, this.eggs)}`,
           };
         },
         buy: () => {
@@ -12477,11 +12811,13 @@ export class AviaryScene extends Phaser.Scene {
           this.coins -= cost;
           this.eggs++;
           playEggPieceSound(this.eggs);
-          this.burst(W / 2, H / 2, 0xffd700, 16);
+          this.playEggPurchaseCelebration(this.eggs);
           if (this.eggs < 3) {
-            this.toast(`Egg piece ${this.eggs}/3 acquired!`);
+            this.toast(`🥚 Sanctuary Egg ${this.eggs}/3 filled!`);
           } else {
-            this.toast('Egg completed! Hatching pet helper!');
+            this.ended = true;
+            this.clearActiveTutorial(true);
+            this.toast('✨ Sanctuary Egg complete! Hatching companion!');
             this.win();
           }
         },
@@ -12558,36 +12894,23 @@ export class AviaryScene extends Phaser.Scene {
       },
     }, totalButtons);
 
-    // 3: Feed (Opens Insaniquarium-style in-game mini-menu ribbon)
+    // 3: Feed (Opens Insaniquarium-style in-game mini-menu ribbon for active special-diet animals!)
     this.addShop(idx++, 'Feed', 'bird_sparrow_0', 0.55, {
       cost: () => 0,
       gem: false,
       enabled: () => true,
       texts: () => {
-        const carnivoreCount = this.birds.filter(
-          (b) => !b.dead && !b.isFeeder && b.species.behavior === 'carnivore'
-        ).length + this.geckos.length;
-        const owlCount = this.birds.filter(
-          (b) => !b.dead && !b.isFeeder && (b.species.behavior === 'apex' || b.species.key === 'owl')
-        ).length;
-        const toucanCount = this.birds.filter(
-          (b) => !b.dead && !b.isFeeder && b.species.key === 'toucan'
-        ).length;
-        const gliderCount = this.gliders.length;
-        const phoenixCount = this.birds.filter(
-          (b) => !b.dead && !b.isFeeder && b.species.key === 'phoenix'
-        ).length;
-
-        const unlockedTypes =
-          (carnivoreCount > 0 ? 1 : 0) +
-          (owlCount > 0 ? 1 : 0) +
-          (toucanCount > 0 ? 1 : 0) +
-          (gliderCount > 0 ? 1 : 0) +
-          (phoenixCount > 0 ? 1 : 0);
-
+        const specs = this.getActiveFeedMenuSpecs();
+        const readyCount = specs.filter((s) => s.activeCount < s.maxCount).length;
         return {
-          sub: this.feedMiniMenuOpen ? '▲ OPEN' : 'MENU',
-          tiny: this.feedMiniMenuOpen ? 'Click to Close' : unlockedTypes > 0 ? `${unlockedTypes} Feeds Ready` : 'Select Food',
+          sub: this.feedMiniMenuOpen ? '▲ OPEN' : specs.length > 0 ? 'MENU' : 'NONE',
+          tiny: this.feedMiniMenuOpen
+            ? 'Click to Close'
+            : specs.length === 0
+            ? 'No Special Diets'
+            : readyCount > 0
+            ? `${readyCount}/${specs.length} Ready`
+            : 'All Summoned',
         };
       },
       buy: () => {
@@ -13001,379 +13324,151 @@ export class AviaryScene extends Phaser.Scene {
 
   openFeedMiniMenu() {
     if (this.feedMiniMenuOpen) return;
-    this.feedMiniMenuOpen = true;
+    const initialSpecs = this.getActiveFeedMenuSpecs();
+    if (initialSpecs.length === 0) {
+      this.toast('No special-diet creatures active right now — adopt or unhide Raptors, Chameleons, Toucans, Owls, or Phoenixes!');
+      return;
+    }
 
-    // Close any modal currently open
+    this.feedMiniMenuOpen = true;
     if (this.modal) this.closeModal();
 
-    const MENU_H = 74;
-    const MENU_Y = BAR_Y - MENU_H; // 626 - 74 = 552
-
-    const container = this.add.container(0, BAR_Y).setDepth(58);
+    const BUBBLE_Y = BAR_Y - 38;
+    const container = this.add.container(0, BAR_Y + 12).setDepth(58);
     this.feedMiniMenuContainer = container;
 
-    // Slide up tween
     this.tweens.add({
       targets: container,
-      y: MENU_Y,
-      duration: 160,
+      y: BUBBLE_Y,
+      duration: 165,
       ease: 'Back.easeOut',
     });
 
-    // Background bar
-    const barGfx = this.add.graphics();
-    // Dark midnight velvet background matching Insaniquarium screenshot
-    barGfx.fillStyle(0x0a0f1d, 0.96);
-    barGfx.fillRect(0, 0, W, MENU_H);
-    // Gold top border
-    barGfx.lineStyle(2.5, 0xd4a034, 1);
-    barGfx.lineBetween(0, 0, W, 0);
-    // Subtle wood-accent bottom border
-    barGfx.lineStyle(2, 0x5a341a, 0.85);
-    barGfx.lineBetween(0, MENU_H - 1, W, MENU_H - 1);
-    container.add(barGfx);
-
-    // Left Title: SELECT FOOD (matching Insaniquarium's bright yellow text layout)
-    const selectTxt = this.add
-      .text(78, 22, 'SELECT', {
+    // Floating hover tooltip pill right above the hovered bubble (invisible until hovered!)
+    const hoverTip = this.add.container(0, -42).setVisible(false);
+    const tipBg = this.add.graphics();
+    const tipTxt = this.add
+      .text(0, 0, '', {
         fontFamily: FONT,
-        fontSize: '15px',
+        fontSize: '11px',
         fontStyle: 'bold',
-        color: '#facc15',
-        stroke: '#000000',
-        strokeThickness: 3.5,
-      })
-      .setOrigin(0.5);
-
-    const foodTxt = this.add
-      .text(78, 46, 'FOOD', {
-        fontFamily: FONT,
-        fontSize: '17px',
-        fontStyle: 'bold',
-        color: '#facc15',
-        stroke: '#000000',
-        strokeThickness: 3.5,
-      })
-      .setOrigin(0.5);
-    container.add([selectTxt, foodTxt]);
-
-    // Tooltip / Description bar in the middle
-    const infoPill = this.add.graphics();
-    infoPill.fillStyle(0x020617, 0.85);
-    infoPill.fillRoundedRect(720, 14, 380, 44, 12);
-    infoPill.lineStyle(1.5, 0x334155, 0.8);
-    infoPill.strokeRoundedRect(720, 14, 380, 44, 12);
-    container.add(infoPill);
-
-    const tipTitle = this.add.text(735, 25, 'FLOCK FOOD DISPENSER', {
-      fontFamily: FONT,
-      fontSize: '12px',
-      fontStyle: 'bold',
-      color: '#fde047',
-    });
-
-    const tipDesc = this.add.text(735, 43, 'Click any food bubble to dispense into your aviary!', {
-      fontFamily: FONT,
-      fontSize: '11px',
-      color: '#cbd5e1',
-    });
-    container.add([tipTitle, tipDesc]);
-
-    // Close Button on far right
-    const closeBtn = this.add.container(W - 75, MENU_H / 2).setDepth(59);
-    const cbg = this.add.graphics();
-    cbg.fillStyle(0x6a1b9a, 1);
-    cbg.fillRoundedRect(-42, -18, 84, 36, 18);
-    cbg.lineStyle(2.5, 0xffd54f, 1);
-    cbg.strokeRoundedRect(-42, -18, 84, 36, 18);
-    const ctxt = this.add
-      .text(0, 0, 'CLOSE', {
-        fontFamily: FONT,
-        fontSize: '14px',
-        fontStyle: 'bold',
-        color: '#ffea75',
-        stroke: '#240733',
+        color: '#fef08a',
+        stroke: '#090d16',
         strokeThickness: 3,
       })
       .setOrigin(0.5);
-    closeBtn.add([cbg, ctxt]);
-    closeBtn.setSize(84, 36).setInteractive({ useHandCursor: true });
-    closeBtn.on('pointerover', () => {
-      cbg.clear();
-      cbg.fillStyle(0x8e24aa, 1);
-      cbg.fillRoundedRect(-42, -18, 84, 36, 18);
-      cbg.lineStyle(2.5, 0xffffff, 1);
-      cbg.strokeRoundedRect(-42, -18, 84, 36, 18);
-    });
-    closeBtn.on('pointerout', () => {
-      cbg.clear();
-      cbg.fillStyle(0x6a1b9a, 1);
-      cbg.fillRoundedRect(-42, -18, 84, 36, 18);
-      cbg.lineStyle(2.5, 0xffd54f, 1);
-      cbg.strokeRoundedRect(-42, -18, 84, 36, 18);
-    });
-    closeBtn.on('pointerdown', () => this.closeFeedMiniMenu());
-    container.add(closeBtn);
+    hoverTip.add([tipBg, tipTxt]);
 
-    // Food bubbles
     const bubbleContainers: Phaser.GameObjects.Container[] = [];
+    let hoveredKey: string | null = null;
 
     const refreshBubbles = () => {
       bubbleContainers.forEach((b) => b.destroy());
       bubbleContainers.length = 0;
 
-      const carnivoreBirds = this.birds.filter(
-        (b) => !b.dead && !b.isFeeder && b.species.behavior === 'carnivore'
-      );
-      const carnivoreCount = carnivoreBirds.length + this.geckos.length;
-      const activeChickFeeders = this.birds.filter(
-        (b) => !b.dead && b.isFeeder && b.stage === 0 && b.species.key !== 'piranha_finch'
-      ).length;
-
-      const owlCount = this.birds.filter(
-        (b) => !b.dead && !b.isFeeder && (b.species.behavior === 'apex' || b.species.key === 'owl')
-      ).length;
-      const activeFalconFeeders = this.birds.filter(
-        (b) => !b.dead && b.isFeeder && b.species.key === 'piranha_finch'
-      ).length;
-
-      const toucanCount = this.birds.filter(
-        (b) => !b.dead && !b.isFeeder && b.species.key === 'toucan'
-      ).length;
-      const activeBeetles = this.coinList.filter((c) => !c.collected && c.isBeetle).length;
-      const maxBeetles = Math.max(2, toucanCount * 2);
-
-      const gliderCount = this.gliders.length;
-      const activeNectar = this.coinList.filter((c) => !c.collected && c.isNectar).length;
-      const maxNectar = Math.max(2, gliderCount * 2);
-
-      const phoenixCount = this.birds.filter(
-        (b) => !b.dead && !b.isFeeder && b.species.key === 'phoenix'
-      ).length;
-      const activeSparks = this.foods.filter((f) => !f.eaten && f.isPetFood && f.units >= 3).length;
-      const maxSparks = Math.max(2, phoenixCount * 2);
-
-      const activeFoodCount = this.foods.filter((f) => !f.eaten && !f.isPetFood).length;
-
-      interface BubbleDef {
-        title: string;
-        targetStr: string;
-        descStr: string;
-        icon: string;
-        scale: number;
-        owned: boolean;
-        limitReached: boolean;
-        activeBadge?: string;
-        action: () => void;
+      const specs = this.getActiveFeedMenuSpecs();
+      if (specs.length === 0) {
+        hoverTip.setVisible(false);
+        this.closeFeedMiniMenu();
+        return;
       }
 
-      const bubbles: BubbleDef[] = [
-        // 1. Live Feeder Chick
-        {
-          title: '🐣 Live Feeder Chick',
-          targetStr: 'Target: Peregrine Falcon, Tree Creeper & Gecko',
-          descStr: 'Carnivores dive to hunt it & drop Brilliant Diamonds (4💎)!',
-          icon: 'bird_sparrow_0',
-          scale: 0.65,
-          owned: carnivoreCount > 0,
-          limitReached: activeChickFeeders >= carnivoreCount,
-          activeBadge: carnivoreCount > 0 && activeChickFeeders > 0 ? `${activeChickFeeders}/${carnivoreCount}` : undefined,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            const chick = new Bird(this, sx, -30, 0, false, false, 'sparrow', true);
-            this.birds.push(chick);
-            this.saveSandbox();
-            this.refreshUi();
-            this.burst(sx, 120, 0xffd54f, 14);
-            this.floatText(sx, 100, '🐣 Feeder Chick!', '#ffea75', '#422817');
-            this.toast(`🐣 Feeder chick arrived for carnivores! (${activeChickFeeders + 1}/${carnivoreCount})`);
-            refreshBubbles();
-          },
-        },
-        // 2. Golden Tree Beetle
-        {
-          title: '🪲 Golden Tree Beetle',
-          targetStr: 'Target: Rainbow Toucan (Beetle Muncher)',
-          descStr: 'Toucan swoops down to catch it & drops Forest Pearls (6💎)!',
-          icon: 'drop_beetle',
-          scale: 1.15,
-          owned: toucanCount > 0,
-          limitReached: activeBeetles >= maxBeetles,
-          activeBadge: toucanCount > 0 && activeBeetles > 0 ? `${activeBeetles}/${maxBeetles}` : undefined,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            this.dropCoin(sx, 100, 150, 'drop_beetle');
-            this.burst(sx, 100, 0xf59e0b, 12);
-            this.floatText(sx, 90, '🪲 Golden Beetle!', '#f59e0b', '#78350f');
-            this.toast(`🪲 Golden Tree Beetle dropped for Toucan! (${activeBeetles + 1}/${maxBeetles})`);
-            refreshBubbles();
-          },
-        },
-        // 3. Feeder Carnivore Bird
-        {
-          title: '🦅 Feeder Carnivore Bird',
-          targetStr: 'Target: Great Horned Owl (Apex Raptor)',
-          descStr: 'Owl devours carnivores & drops Gem Treasure Chests (15💎)!',
-          icon: 'bird_piranha_finch',
-          scale: 0.52,
-          owned: owlCount > 0,
-          limitReached: activeFalconFeeders >= owlCount,
-          activeBadge: owlCount > 0 && activeFalconFeeders > 0 ? `${activeFalconFeeders}/${owlCount}` : undefined,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            const falcon = new Bird(this, sx, -30, 1, false, false, 'piranha_finch', true);
-            this.birds.push(falcon);
-            this.saveSandbox();
-            this.refreshUi();
-            this.burst(sx, 120, 0x38bdf8, 14);
-            this.floatText(sx, 100, '🦅 Feeder Falcon!', '#38bdf8', '#0c4a6e');
-            this.toast(`🦅 Feeder Carnivore bird arrived for Owl! (${activeFalconFeeders + 1}/${owlCount})`);
-            refreshBubbles();
-          },
-        },
-        // 4. Sweet Amber Nectar
-        {
-          title: '🍯 Sweet Amber Nectar',
-          targetStr: 'Target: Sugar Glider',
-          descStr: 'Glider feasted on nectar & drops a blazing Cinder Acorn (5💎)!',
-          icon: 'drop_nectar',
-          scale: 1.15,
-          owned: gliderCount > 0,
-          limitReached: activeNectar >= maxNectar,
-          activeBadge: gliderCount > 0 && activeNectar > 0 ? `${activeNectar}/${maxNectar}` : undefined,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            this.dropCoin(sx, 100, 200, 'drop_nectar');
-            this.burst(sx, 100, 0xf59e0b, 12);
-            this.floatText(sx, 90, '🍯 Amber Nectar!', '#fbbf24', '#78350f');
-            this.toast(`🍯 Amber Nectar dropped for Sugar Glider! (${activeNectar + 1}/${maxNectar})`);
-            refreshBubbles();
-          },
-        },
-        // 5. Sacred Solar Sparks
-        {
-          title: '🔥 Sacred Solar Sparks',
-          targetStr: 'Target: Golden Phoenix (Solar Deity)',
-          descStr: 'Celestial spark. Phoenix feeds & radiates 500c Sun Embers (8💎)!',
-          icon: 'spark',
-          scale: 1.25,
-          owned: phoenixCount > 0,
-          limitReached: activeSparks >= maxSparks,
-          activeBadge: phoenixCount > 0 && activeSparks > 0 ? `${activeSparks}/${maxSparks}` : undefined,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            this.dropFood(sx, 70, true, 3);
-            this.burst(sx, 70, 0xff7700, 16);
-            this.burst(sx, 70, 0xffea00, 12);
-            this.floatText(sx, 75, '🔥 Solar Spark!', '#f59e0b', '#7c2d12');
-            this.toast(`🔥 Offered Solar Spark to Golden Phoenix! (${activeSparks + 1}/${maxSparks})`);
-            refreshBubbles();
-          },
-        },
-        // 6. Parachute Seeds
-        {
-          title: '🌾 Parachute Seeds',
-          targetStr: 'Target: All Songbirds, Canaries & Breeders',
-          descStr: 'Fresh seeds floating down gently with spinning parachute!',
-          icon: 'seed',
-          scale: 1.8,
-          owned: true,
-          limitReached: activeFoodCount >= this.maxFood,
-          activeBadge: `${activeFoodCount}/${this.maxFood}`,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            this.dropFood(sx, 70);
-            const foodName = this.quality === 1 ? '🥖 Breadcrumb!' : this.quality === 2 ? '🍁 Maple Seed!' : '🐛 Golden Grub!';
-            this.floatText(sx, 75, foodName, '#86efac', '#14532d');
-            refreshBubbles();
-          },
-        },
-        // 7. Golden Protein Grubs
-        {
-          title: '🐛 Golden Protein Grubs',
-          targetStr: 'Target: Growing Fledglings & Gourmet Birds',
-          descStr: 'Plump golden grubs on leaf gliders & dandelion parasols!',
-          icon: FOOD_TEX[2] ?? 'grub_leaf',
-          scale: 1.9,
-          owned: true,
-          limitReached: activeFoodCount >= this.maxFood,
-          action: () => {
-            const sx = Phaser.Math.Between(200, W - 200);
-            this.dropFood(sx, 70, true, 3);
-            this.floatText(sx, 75, '🐛 Golden Grub!', '#facc15', '#713f12');
-            refreshBubbles();
-          },
-        },
-      ];
+      const feedShop = this.shops.find((s) => s.title.text === 'Feed');
+      const anchorX = feedShop ? feedShop.btn.c.x : W / 2;
+      const spacing = 62;
+      const totalSpan = (specs.length - 1) * spacing;
+      const startX = Phaser.Math.Clamp(anchorX - totalSpan / 2, 46, W - 46 - totalSpan);
 
-      const startX = 185;
-      const spacing = 75;
+      let activeHoverUpdated = false;
 
-      bubbles.forEach((b, i) => {
+      specs.forEach((b, i) => {
         const bx = startX + i * spacing;
-        const by = MENU_H / 2;
-        const bCont = this.add.container(bx, by);
+        const bCont = this.add.container(bx, 0);
 
-        const isReady = b.owned && !b.limitReached;
+        const isSummonedFull = b.activeCount >= b.maxCount;
+        const isReady = !isSummonedFull;
 
+        // Soft drop shadow + glowing circular floating bubble (no bar!)
         const circleGfx = this.add.graphics();
-        // Base dark purple/navy circle matching Insaniquarium screenshot
-        circleGfx.fillStyle(isReady ? 0x2e1065 : 0x1e1b4b, 0.95);
+        circleGfx.fillStyle(0x000000, 0.34);
+        circleGfx.fillCircle(0, 4, 25);
+        circleGfx.fillStyle(isReady ? 0x2e1065 : 0x1e293b, 0.96);
         circleGfx.fillCircle(0, 0, 24);
-        // Outer ring
-        circleGfx.lineStyle(2.5, isReady ? 0xffd54f : b.owned ? 0xd97706 : 0x475569, 1);
+        circleGfx.lineStyle(2.6, isReady ? 0xffd54f : 0xf59e0b, isReady ? 1 : 0.72);
         circleGfx.strokeCircle(0, 0, 24);
 
-        const iconImg = this.add.image(0, 0, b.icon).setScale(b.scale);
-        if (b.icon === 'spark') iconImg.setTint(0xffd700);
+        const iconImg = this.add.image(0, -1, b.icon);
+        const natMax = Math.max(1, iconImg.width || 44, iconImg.height || 44);
+        iconImg.setScale(Math.min(b.scale, 34 / natMax));
+        iconImg.setAlpha(isReady ? 1.0 : 0.48);
 
-        if (!b.owned) {
-          iconImg.setAlpha(0.35);
-          // Lock badge
-          const lockTxt = this.add.text(8, 6, '🔒', { fontSize: '12px' }).setOrigin(0.5);
-          bCont.add([circleGfx, iconImg, lockTxt]);
-        } else {
-          iconImg.setAlpha(b.limitReached ? 0.6 : 1.0);
-          bCont.add([circleGfx, iconImg]);
+        const pillText = isSummonedFull
+          ? `OUT ${b.activeCount}/${b.maxCount}`
+          : b.activeCount > 0
+          ? `${b.activeCount}/${b.maxCount}`
+          : 'READY';
+        const pillW = Math.max(38, pillText.length * 5.8 + 10);
+        const badgeGfx = this.add.graphics();
+        badgeGfx.fillStyle(
+          isSummonedFull ? 0xb45309 : b.activeCount > 0 ? 0x0284c7 : 0x16a34a,
+          0.96
+        );
+        badgeGfx.fillRoundedRect(-pillW / 2, 13, pillW, 14, 7);
+        badgeGfx.lineStyle(1, isSummonedFull ? 0xfde68a : 0xffffff, 0.6);
+        badgeGfx.strokeRoundedRect(-pillW / 2, 13, pillW, 14, 7);
 
-          if (b.activeBadge) {
-            const badgeGfx = this.add.graphics();
-            badgeGfx.fillStyle(b.limitReached ? 0xd97706 : 0x16a34a, 0.92);
-            badgeGfx.fillRoundedRect(-14, 11, 28, 14, 7);
-            const badgeTxt = this.add
-              .text(0, 18, b.activeBadge, {
-                fontFamily: FONT,
-                fontSize: '8.5px',
-                fontStyle: 'bold',
-                color: '#ffffff',
-              })
-              .setOrigin(0.5);
-            bCont.add([badgeGfx, badgeTxt]);
-          }
+        const badgeTxt = this.add
+          .text(0, 20, pillText, {
+            fontFamily: FONT,
+            fontSize: '8.5px',
+            fontStyle: 'bold',
+            color: '#ffffff',
+          })
+          .setOrigin(0.5);
+
+        bCont.add([circleGfx, iconImg, badgeGfx, badgeTxt]);
+        bCont.setSize(52, 54).setInteractive({ useHandCursor: isReady });
+
+        const showTooltip = () => {
+          const label = isSummonedFull
+            ? `${b.title} • Already Out (${b.activeCount}/${b.maxCount})`
+            : `${b.title} (${b.activeCount}/${b.maxCount})`;
+          tipTxt.setText(label);
+          tipTxt.setColor(isSummonedFull ? '#fbbf24' : '#fef08a');
+          const tw = tipTxt.width + 20;
+          tipBg.clear();
+          tipBg.fillStyle(0x0f172a, 0.92);
+          tipBg.fillRoundedRect(-tw / 2, -13, tw, 26, 13);
+          tipBg.lineStyle(1.5, isSummonedFull ? 0xf59e0b : 0xffd54f, 0.9);
+          tipBg.strokeRoundedRect(-tw / 2, -13, tw, 26, 13);
+          hoverTip.setPosition(Phaser.Math.Clamp(bx, tw / 2 + 12, W - tw / 2 - 12), -40);
+          hoverTip.setVisible(true);
+          container.bringToTop(hoverTip);
+        };
+
+        if (hoveredKey === b.key) {
+          activeHoverUpdated = true;
+          showTooltip();
         }
 
-        bCont.setSize(48, 48).setInteractive({ useHandCursor: isReady });
-
         bCont.on('pointerover', () => {
+          hoveredKey = b.key;
           if (isReady) bCont.setScale(1.12);
-          tipTitle.setText(b.title + (b.owned ? '' : ' (🔒 LOCKED)'));
-          tipTitle.setColor(isReady ? '#fde047' : b.owned ? '#fbbf24' : '#f87171');
-          tipDesc.setText(b.owned ? b.targetStr + ' • ' + b.descStr : `Requires ${b.title} creature in your flock!`);
+          showTooltip();
         });
 
         bCont.on('pointerout', () => {
+          if (hoveredKey === b.key) {
+            hoveredKey = null;
+            hoverTip.setVisible(false);
+          }
           bCont.setScale(1.0);
-          tipTitle.setText('FLOCK FOOD DISPENSER');
-          tipTitle.setColor('#fde047');
-          tipDesc.setText('Click any food bubble to dispense into your aviary!');
         });
 
-        bCont.on('pointerdown', () => {
-          if (!b.owned) {
-            return this.toast(`🔒 ${b.title} is locked! ${b.targetStr}`);
-          }
-          if (b.limitReached) {
-            return this.toast(`⏳ Limit reached for ${b.title}! Wait for flock to feed.`);
+        bCont.on('pointerdown', (ptr: Phaser.Input.Pointer, _lx: number, _ly: number, ev: Phaser.Types.Input.EventData) => {
+          ev.stopPropagation();
+          if (b.activeCount >= b.maxCount) {
+            return this.toast(`⏳ ${b.title} is already summoned (${b.activeCount}/${b.maxCount})! Wait for ${b.consumerLabel} to feed.`);
           }
           playBirdEatSound();
           b.action();
@@ -13382,15 +13477,270 @@ export class AviaryScene extends Phaser.Scene {
         container.add(bCont);
         bubbleContainers.push(bCont);
       });
+
+      if (!activeHoverUpdated) {
+        hoverTip.setVisible(false);
+      }
+      container.bringToTop(hoverTip);
     };
 
+    container.add(hoverTip);
+    this.refreshFeedMiniMenuFn = refreshBubbles;
+    this.lastFeedMenuSig = this.getFeedMenuStateSig();
     refreshBubbles();
     this.refreshUi();
+  }
+
+  private getActiveFeedMenuSpecs() {
+    const isActiveOwnedBird = (b: Bird) => !b.dead && !b.hidden && !b.isFeeder && !b.isMamaSpawn;
+
+    const carnivoreBirds = this.birds.filter(
+      (b) => isActiveOwnedBird(b) && b.species.behavior === 'carnivore'
+    );
+    const carnivoreCount = carnivoreBirds.length + this.geckos.length;
+    const activeChickFeeders = this.birds.filter(
+      (b) => !b.dead && b.isFeeder && b.stage === 0 && b.species.key !== 'piranha_finch'
+    ).length;
+
+    const chameleonCount = this.birds.filter(
+      (b) => isActiveOwnedBird(b) && b.species.key === 'chameleon'
+    ).length;
+    const activeMoths = this.coinList.filter(
+      (c) => !c.collected && c.isBeetle && (c as any).isMothFood
+    ).length;
+
+    const toucanCount = this.birds.filter(
+      (b) => isActiveOwnedBird(b) && b.species.key === 'toucan'
+    ).length;
+    const activeBeetles = this.coinList.filter(
+      (c) => !c.collected && c.isBeetle && !(c as any).isMothFood
+    ).length;
+
+    const owlCount = this.birds.filter(
+      (b) => isActiveOwnedBird(b) && (b.species.behavior === 'apex' || b.species.key === 'owl')
+    ).length;
+    const activeFalconFeeders = this.birds.filter(
+      (b) => !b.dead && b.isFeeder && b.species.key === 'piranha_finch'
+    ).length;
+
+    const gliderCount = this.gliders.length;
+    const activeNectar = this.coinList.filter((c) => !c.collected && c.isNectar).length;
+
+    const phoenixCount = this.birds.filter(
+      (b) => isActiveOwnedBird(b) && b.species.key === 'phoenix'
+    ).length;
+    const activeSparks = this.foods.filter(
+      (f) => !f.eaten && ((f as any).isSolarSpark || (f.isPetFood && f.units >= 3 && !f.isCinderAcorn))
+    ).length;
+    const activeCinderAcorns = this.foods.filter((f) => !f.eaten && f.isCinderAcorn).length;
+
+    interface ActiveFeedSpec {
+      key: string;
+      title: string;
+      consumerLabel: string;
+      targetStr: string;
+      descStr: string;
+      icon: string;
+      scale: number;
+      activeCount: number;
+      maxCount: number;
+      action: () => void;
+    }
+
+    const specs: ActiveFeedSpec[] = [];
+
+    // 1. Live Feeder Chick (for Falcons, Mantis, Horned Frog, Tree Monitor & Cinder Gecko)
+    if (carnivoreCount > 0) {
+      specs.push({
+        key: 'feeder_chick',
+        title: '🐣 Live Feeder Chick',
+        consumerLabel: 'your Carnivores',
+        targetStr: 'For: Falcons, Mantis, Horned Frog, Monitor & Gecko',
+        descStr: 'Carnivores hunt it & drop Diamonds / Orchid Moths!',
+        icon: 'bird_sparrow_0',
+        scale: 0.65,
+        activeCount: activeChickFeeders,
+        maxCount: carnivoreCount,
+        action: () => {
+          const sx = Phaser.Math.Between(200, W - 200);
+          const chick = new Bird(this, sx, -30, 0, false, false, 'sparrow', true);
+          this.birds.push(chick);
+          this.saveSandbox();
+          this.burst(sx, 120, 0xffd54f, 14);
+          this.floatText(sx, 100, '🐣 Feeder Chick!', '#ffea75', '#422817');
+          this.toast(`🐣 Summoned Live Feeder Chick (${activeChickFeeders + 1}/${carnivoreCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+    }
+
+    // 2. Orchid Moth (for Canopy Chameleon!)
+    if (chameleonCount > 0) {
+      specs.push({
+        key: 'orchid_moth',
+        title: '🦋 Orchid Moth',
+        consumerLabel: 'Canopy Chameleon',
+        targetStr: 'For: Canopy Chameleon (Tongue-Snatcher)',
+        descStr: 'Flutters through the canopy! Chameleon snatches it & drops Sun Amber (6💎)!',
+        icon: 'drop_moth',
+        scale: 1.0,
+        activeCount: activeMoths,
+        maxCount: chameleonCount,
+        action: () => {
+          const sx = Phaser.Math.Between(220, W - 220);
+          this.dropCoin(sx, 180, 150, 'drop_moth');
+          this.burst(sx, 180, 0xf472b6, 14);
+          this.floatText(sx, 155, '🦋 Orchid Moth!', '#f9a8d4', '#831843');
+          this.toast(`🦋 Summoned Orchid Moth for Chameleon (${activeMoths + 1}/${chameleonCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+    }
+
+    // 3. Golden Tree Beetle (for Rainbow Toucan!)
+    if (toucanCount > 0) {
+      specs.push({
+        key: 'golden_beetle',
+        title: '🪲 Golden Tree Beetle',
+        consumerLabel: 'Rainbow Toucan',
+        targetStr: 'For: Rainbow Toucan (Beetle Muncher)',
+        descStr: 'Toucan swoops mid-air to catch it & drops Sun Pearls (6💎)!',
+        icon: 'drop_beetle',
+        scale: 1.0,
+        activeCount: activeBeetles,
+        maxCount: toucanCount,
+        action: () => {
+          const sx = Phaser.Math.Between(220, W - 220);
+          this.dropCoin(sx, 150, 150, 'drop_beetle');
+          this.burst(sx, 150, 0xf59e0b, 12);
+          this.floatText(sx, 130, '🪲 Golden Beetle!', '#f59e0b', '#78350f');
+          this.toast(`🪲 Summoned Golden Tree Beetle for Toucan (${activeBeetles + 1}/${toucanCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+    }
+
+    // 4. Feeder Carnivore Bird (for Great Horned Owl!)
+    if (owlCount > 0) {
+      specs.push({
+        key: 'feeder_falcon',
+        title: '🦅 Feeder Carnivore',
+        consumerLabel: 'Great Horned Owl',
+        targetStr: 'For: Great Horned Owl (Apex Raptor)',
+        descStr: 'Owl hunts feeder carnivores & drops Gem Chests (15💎)!',
+        icon: 'bird_piranha_finch',
+        scale: 0.52,
+        activeCount: activeFalconFeeders,
+        maxCount: owlCount,
+        action: () => {
+          const sx = Phaser.Math.Between(200, W - 200);
+          const falcon = new Bird(this, sx, -30, 1, false, false, 'piranha_finch', true);
+          this.birds.push(falcon);
+          this.saveSandbox();
+          this.burst(sx, 120, 0x38bdf8, 14);
+          this.floatText(sx, 100, '🦅 Feeder Carnivore!', '#38bdf8', '#0c4a6e');
+          this.toast(`🦅 Summoned Feeder Carnivore for Owl (${activeFalconFeeders + 1}/${owlCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+    }
+
+    // 5. Sweet Amber Nectar (for Sugar Glider!)
+    if (gliderCount > 0) {
+      specs.push({
+        key: 'amber_nectar',
+        title: '🍯 Sweet Amber Nectar',
+        consumerLabel: 'Sugar Glider',
+        targetStr: 'For: Sugar Glider',
+        descStr: 'Glider swoops to feast on nectar & drops Cinder Acorns (5💎)!',
+        icon: 'drop_nectar',
+        scale: 1.0,
+        activeCount: activeNectar,
+        maxCount: gliderCount,
+        action: () => {
+          const sx = Phaser.Math.Between(200, W - 200);
+          this.dropCoin(sx, 110, 200, 'drop_nectar');
+          this.burst(sx, 110, 0xf59e0b, 12);
+          this.floatText(sx, 95, '🍯 Amber Nectar!', '#fbbf24', '#78350f');
+          this.toast(`🍯 Summoned Sweet Amber Nectar for Sugar Glider (${activeNectar + 1}/${gliderCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+    }
+
+    // 6. Sacred Solar Spark & 7. Blazing Cinder Acorn (for Golden Phoenix!)
+    if (phoenixCount > 0) {
+      specs.push({
+        key: 'solar_spark',
+        title: '🔥 Sacred Solar Spark',
+        consumerLabel: 'Golden Phoenix',
+        targetStr: 'For: Golden Phoenix (Solar Deity)',
+        descStr: 'Celestial spark! Phoenix feeds & radiates Sun Embers (8💎)!',
+        icon: 'solar_spark_icon',
+        scale: 1.0,
+        activeCount: activeSparks,
+        maxCount: phoenixCount,
+        action: () => {
+          const sx = Phaser.Math.Between(220, W - 220);
+          const f = this.dropFood(sx, 75, true, 3);
+          if (f) {
+            (f as any).isSolarSpark = true;
+            f.img.setTexture('solar_spark_icon');
+          }
+          this.burst(sx, 75, 0xff7700, 16);
+          this.burst(sx, 75, 0xffea00, 12);
+          this.floatText(sx, 75, '🔥 Solar Spark!', '#f59e0b', '#7c2d12');
+          this.toast(`🔥 Summoned Sacred Solar Spark for Phoenix (${activeSparks + 1}/${phoenixCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+
+      specs.push({
+        key: 'cinder_acorn',
+        title: '🌰 Blazing Cinder Acorn',
+        consumerLabel: 'Golden Phoenix',
+        targetStr: 'For: Golden Phoenix (Solar Radiance Treat)',
+        descStr: 'Volcanic acorn! Phoenix devours it in a burst of Solar Radiance & drops Embers!',
+        icon: 'cinder_acorn',
+        scale: 1.0,
+        activeCount: activeCinderAcorns,
+        maxCount: phoenixCount,
+        action: () => {
+          const sx = Phaser.Math.Between(220, W - 220);
+          this.dropCinderAcorn(sx, 80);
+          this.burst(sx, 80, 0xff5722, 16);
+          this.floatText(sx, 75, '🌰 Cinder Acorn!', '#fb923c', '#450a0a');
+          this.toast(`🌰 Summoned Blazing Cinder Acorn for Phoenix (${activeCinderAcorns + 1}/${phoenixCount})!`);
+          this.syncLiveFeedMiniMenu();
+        },
+      });
+    }
+
+    return specs;
+  }
+
+  private getFeedMenuStateSig(): string {
+    return this.getActiveFeedMenuSpecs()
+      .map((s) => `${s.key}:${s.activeCount}/${s.maxCount}`)
+      .join('|');
+  }
+
+  private syncLiveFeedMiniMenu() {
+    const sig = this.getFeedMenuStateSig();
+    if (this.feedMiniMenuOpen && sig !== this.lastFeedMenuSig) {
+      this.lastFeedMenuSig = sig;
+      this.refreshFeedMiniMenuFn?.();
+    }
+    if (this.sandbox && sig !== this.lastToolbarFeedSig) {
+      this.lastToolbarFeedSig = sig;
+      this.refreshUi();
+    }
   }
 
   closeFeedMiniMenu() {
     if (!this.feedMiniMenuOpen || !this.feedMiniMenuContainer) return;
     this.feedMiniMenuOpen = false;
+    this.refreshFeedMiniMenuFn = undefined;
 
     this.tweens.add({
       targets: this.feedMiniMenuContainer,
@@ -13611,12 +13961,16 @@ export class AviaryScene extends Phaser.Scene {
     }
   }
 
-  nearestBeetle(x: number, y: number): Coin | undefined {
+  nearestBeetle(x: number, y: number, preferMoth?: boolean): Coin | undefined {
     let best: Coin | undefined;
     let bd = Infinity;
     for (const c of this.coinList) {
       if (c.collected || !c.isBeetle) continue;
-      const d = Phaser.Math.Distance.Between(x, y, c.img.x, c.img.y);
+      let d = Phaser.Math.Distance.Between(x, y, c.img.x, c.img.y);
+      if (preferMoth !== undefined) {
+        const isMoth = !!(c as any).isMothFood;
+        if (preferMoth !== isMoth) d += 600;
+      }
       if (d < bd) {
         bd = d;
         best = c;
@@ -14354,14 +14708,26 @@ export class AviaryScene extends Phaser.Scene {
       .setDepth(87);
     this.modalItems.push(sub);
 
-    // Bird preview icon
+    // 3D-baked creature preview icon (already includes wings/limbs)
     const texKey = b.mama ? 'mama' : b.species.key;
     const bodyKey = this.textures.exists(`bird_${texKey}`) ? `bird_${texKey}` : 'bird_sparrow';
-    const wingKey = this.textures.exists(`wing_${texKey}`) ? `wing_${texKey}` : 'wing_sparrow';
     const birdPreview = this.add.container(W / 2 - 165, H / 2 - 20).setDepth(87);
     const bodyImg = this.add.image(0, 0, bodyKey).setScale(1.25);
-    const wingImg = this.add.image(-6, 4, wingKey).setScale(1.25).setOrigin(0.78, 0.5);
-    birdPreview.add([bodyImg, wingImg]);
+    if (b.colorVariant === 'translucent') {
+      bodyImg.setAlpha(0.55);
+      bodyImg.setTint(0x93c5fd);
+    } else if (b.colorVariant === 'golden') {
+      bodyImg.setTint(0xffd700);
+    } else if (b.colorVariant === 'sapphire') {
+      bodyImg.setTint(0x38bdf8);
+    } else if (b.colorVariant === 'emerald') {
+      bodyImg.setTint(0x4ade80);
+    } else if (b.colorVariant === 'ruby') {
+      bodyImg.setTint(0xf43f5e);
+    } else if (b.colorVariant === 'amethyst') {
+      bodyImg.setTint(0xc084fc);
+    }
+    birdPreview.add(bodyImg);
     this.modalItems.push(birdPreview);
 
     // Suggestions pool based on species
@@ -14729,42 +15095,31 @@ export class AviaryScene extends Phaser.Scene {
         slotC.add(sbg);
 
         if (b) {
-          // Miniature bird preview
+          // Miniature 3D-baked creature portrait (already includes wings/limbs)
           const miniBody = this.add.image(0, 0, b.mama ? 'bird_mama' : 'bird_' + b.species.key).setScale(0.62);
-          const miniWing = this.add.image(-5, 3, b.mama ? 'wing_mama' : 'wing_' + b.species.key).setScale(0.62).setOrigin(0.78, 0.5);
           if (b.colorVariant && b.colorVariant !== 'normal') {
             if (b.colorVariant === 'translucent') {
               miniBody.setAlpha(0.55);
-              miniWing.setAlpha(0.65);
               miniBody.setTint(0x93c5fd);
-              miniWing.setTint(0xc7d2fe);
             } else if (b.colorVariant === 'rainbow') {
               miniBody.setTint(0xf43f5e);
-              miniWing.setTint(0x38bdf8);
             } else if (b.colorVariant === 'golden') {
               miniBody.setTint(0xffd700);
-              miniWing.setTint(0xf59e0b);
             } else if (b.colorVariant === 'sapphire') {
               miniBody.setTint(0x38bdf8);
-              miniWing.setTint(0x2563eb);
             } else if (b.colorVariant === 'emerald') {
               miniBody.setTint(0x4ade80);
-              miniWing.setTint(0x16a34a);
             } else if (b.colorVariant === 'ruby') {
               miniBody.setTint(0xf43f5e);
-              miniWing.setTint(0xbe123c);
             } else if (b.colorVariant === 'amethyst') {
               miniBody.setTint(0xc084fc);
-              miniWing.setTint(0x7e22ce);
             } else if (b.colorVariant === 'inverted') {
               miniBody.setTint(0x06b6d4);
-              miniWing.setTint(0xf43f5e);
             }
           } else {
             if (b.body.isTinted) miniBody.setTint(b.body.tintTopLeft);
-            if (b.wing.isTinted) miniWing.setTint(b.wing.tintTopLeft);
           }
-          slotC.add([miniBody, miniWing]);
+          slotC.add(miniBody);
 
           if (b.colorVariant && b.colorVariant !== 'normal') {
             const vIcon = b.colorVariant === 'rainbow' ? '🌈' : b.colorVariant === 'translucent' ? '✨' : b.colorVariant === 'golden' ? '👑' : '💎';
@@ -14877,54 +15232,48 @@ export class AviaryScene extends Phaser.Scene {
         showcaseItems.push(bCircle);
       }
 
-      // Animated bird preview in center
+      // Animated 3D-baked creature preview in center
       const birdPreviewC = this.add.container(cx, oy).setDepth(84);
       const prevBody = this.add.image(0, 0, currentBird.mama ? 'bird_mama' : 'bird_' + currentBird.species.key).setScale(1.4);
-      const prevWing = this.add.image(-11, 7, currentBird.mama ? 'wing_mama' : 'wing_' + currentBird.species.key).setScale(1.4).setOrigin(0.78, 0.5);
       if (currentBird.colorVariant && currentBird.colorVariant !== 'normal') {
         if (currentBird.colorVariant === 'translucent') {
+          const ghostGlow = this.add.image(0, 0, currentBird.mama ? 'bird_mama' : 'bird_' + currentBird.species.key)
+            .setScale(1.48)
+            .setAlpha(0.28)
+            .setTint(0x38bdf8);
+          birdPreviewC.add(ghostGlow);
           prevBody.setAlpha(0.55);
-          prevWing.setAlpha(0.65);
           prevBody.setTint(0x93c5fd);
-          prevWing.setTint(0xc7d2fe);
         } else if (currentBird.colorVariant === 'rainbow') {
           prevBody.setTint(0xf43f5e);
-          prevWing.setTint(0x38bdf8);
         } else if (currentBird.colorVariant === 'golden') {
           prevBody.setTint(0xffd700);
-          prevWing.setTint(0xf59e0b);
         } else if (currentBird.colorVariant === 'sapphire') {
           prevBody.setTint(0x38bdf8);
-          prevWing.setTint(0x2563eb);
         } else if (currentBird.colorVariant === 'emerald') {
           prevBody.setTint(0x4ade80);
-          prevWing.setTint(0x16a34a);
         } else if (currentBird.colorVariant === 'ruby') {
           prevBody.setTint(0xf43f5e);
-          prevWing.setTint(0xbe123c);
         } else if (currentBird.colorVariant === 'amethyst') {
           prevBody.setTint(0xc084fc);
-          prevWing.setTint(0x7e22ce);
         } else if (currentBird.colorVariant === 'inverted') {
           prevBody.setTint(0x06b6d4);
-          prevWing.setTint(0xf43f5e);
         }
       } else {
         if (currentBird.body.isTinted) prevBody.setTint(currentBird.body.tintTopLeft);
-        if (currentBird.wing.isTinted) prevWing.setTint(currentBird.wing.tintTopLeft);
       }
-      birdPreviewC.add([prevBody, prevWing]);
+      birdPreviewC.add(prevBody);
 
-      // Flapping wing tween
+      // Subtle breathing & hover tween
       this.tweens.add({
-        targets: prevWing,
-        angle: 18,
-        duration: 220,
+        targets: prevBody,
+        scaleX: 1.44,
+        scaleY: 1.36,
+        duration: 850,
         yoyo: true,
         repeat: -1,
+        ease: 'Sine.easeInOut',
       });
-
-      // Subtle body hover tween
       this.tweens.add({
         targets: birdPreviewC,
         y: oy - 6,
@@ -14953,21 +15302,28 @@ export class AviaryScene extends Phaser.Scene {
       showcaseItems.push(birdPreviewC);
 
       // 3. Dossier Plaque
-      const py = H / 2 + 65;
+      const topY = H / 2 - 14;
+      const plaqueH = 154;
       const dossier = this.add.graphics().setDepth(82);
       dossier.fillStyle(0x1a1007, 1);
-      dossier.fillRoundedRect(cx - 225, py - 65, 450, 130, 12);
+      dossier.fillRoundedRect(cx - 225, topY, 450, plaqueH, 12);
       dossier.lineStyle(2.5, 0x8a5b23, 1);
-      dossier.strokeRoundedRect(cx - 225, py - 65, 450, 130, 12);
+      dossier.strokeRoundedRect(cx - 225, topY, 450, plaqueH, 12);
       dossier.lineStyle(1, 0xd4a034, 0.7);
-      dossier.strokeRoundedRect(cx - 221, py - 61, 442, 122, 10);
+      dossier.strokeRoundedRect(cx - 221, topY + 4, 442, plaqueH - 8, 10);
+      // Highlighted diet banner strip inside dossier
+      dossier.fillStyle(0x0c4a6e, 0.45);
+      dossier.fillRoundedRect(cx - 211, topY + 55, 422, 23, 6);
+      dossier.lineStyle(1, 0x38bdf8, 0.45);
+      dossier.strokeRoundedRect(cx - 211, topY + 55, 422, 23, 6);
       showcaseItems.push(dossier);
 
       const labelStyle = { fontFamily: FONT, fontSize: '11px', fontStyle: 'bold', color: '#ffd54f' };
       const valStyle = { fontFamily: FONT, fontSize: '12px', fontStyle: 'bold', color: '#ffffff' };
 
+      const isNonBird = ['horned_frog', 'mantis', 'chameleon', 'tree_monitor'].includes(currentBird.species.key);
       const variantLabels: Record<string, string> = {
-        normal: 'STANDARD PLUMAGE',
+        normal: isNonBird ? 'STANDARD MORPH' : 'STANDARD PLUMAGE',
         rainbow: '🌈 RAINBOW CHROMA',
         translucent: '✨ TRANSLUCENT GHOST',
         golden: '👑 RADIANT GOLD',
@@ -14977,29 +15333,33 @@ export class AviaryScene extends Phaser.Scene {
         amethyst: '🔮 MYSTIC AMETHYST',
         inverted: '⚡ INVERTED NEON',
       };
-      const vLabel = variantLabels[currentBird.colorVariant || 'normal'] || 'STANDARD PLUMAGE';
+      const vLabel = variantLabels[currentBird.colorVariant || 'normal'] || variantLabels.normal;
 
-      const l1 = this.add.text(cx - 205, py - 52, 'PURCHASED:', labelStyle).setDepth(83);
-      const v1 = this.add.text(cx - 125, py - 52, currentBird.purchaseDate || 'OCT 25, 2026', valStyle).setDepth(83);
+      const l1 = this.add.text(cx - 205, topY + 12, 'PURCHASED:', labelStyle).setDepth(83);
+      const v1 = this.add.text(cx - 125, topY + 12, currentBird.purchaseDate || 'OCT 25, 2026', valStyle).setDepth(83);
 
-      const lVar = this.add.text(cx + 10, py - 52, 'FEATHERS:', labelStyle).setDepth(83);
-      const vVar = this.add.text(cx + 80, py - 52, vLabel, { ...valStyle, color: '#fef08a' }).setDepth(83);
+      const lVar = this.add.text(cx - 8, topY + 12, isNonBird ? 'MORPH:' : 'FEATHERS:', labelStyle).setDepth(83);
+      const vVar = this.add.text(cx + 60, topY + 12, vLabel, { ...valStyle, color: '#fef08a' }).setDepth(83);
 
-      const l2 = this.add.text(cx - 205, py - 28, 'HOMETOWN:', labelStyle).setDepth(83);
-      const v2 = this.add.text(cx - 125, py - 28, (currentBird.hometown || 'Canopy Aviary').toUpperCase(), valStyle).setDepth(83);
+      const l2 = this.add.text(cx - 205, topY + 34, 'HOMETOWN:', labelStyle).setDepth(83);
+      const v2 = this.add.text(cx - 125, topY + 34, (currentBird.hometown || 'Canopy Aviary').toUpperCase(), valStyle).setDepth(83);
 
-      const l3 = this.add.text(cx + 10, py - 28, 'MENTAL:', labelStyle).setDepth(83);
-      const v3 = this.add.text(cx + 80, py - 28, (currentBird.mentalState || 'TOTALLY STOKED').toUpperCase(), { ...valStyle, color: '#86efac' }).setDepth(83);
+      const l3 = this.add.text(cx - 8, topY + 34, 'MENTAL:', labelStyle).setDepth(83);
+      const v3 = this.add.text(cx + 60, topY + 34, (currentBird.mentalState || 'TOTALLY STOKED').toUpperCase(), { ...valStyle, color: '#86efac' }).setDepth(83);
 
-      const l4 = this.add.text(cx - 205, py - 4, 'ADDITIONAL NOTES:', labelStyle).setDepth(83);
-      const v4 = this.add.text(cx - 205, py + 12, (currentBird.additionalNotes || currentBird.species.desc).toUpperCase(), {
+      const dietStr = (currentBird.species.foodDiet || 'Seeds & Grains').toUpperCase();
+      const lDiet = this.add.text(cx - 205, topY + 60, 'FEEDS ON:', { ...labelStyle, color: '#fde047' }).setDepth(83);
+      const vDiet = this.add.text(cx - 125, topY + 59, dietStr, { ...valStyle, color: '#7dd3fc' }).setDepth(83);
+
+      const l4 = this.add.text(cx - 205, topY + 86, 'ADDITIONAL NOTES:', labelStyle).setDepth(83);
+      const v4 = this.add.text(cx - 205, topY + 102, (currentBird.additionalNotes || currentBird.species.desc).toUpperCase(), {
         fontFamily: FONT,
         fontSize: '11px',
         color: '#e2e8f0',
         wordWrap: { width: 410 },
       }).setDepth(83);
 
-      showcaseItems.push(l1, v1, lVar, vVar, l2, v2, l3, v3, l4, v4);
+      showcaseItems.push(l1, v1, lVar, vVar, l2, v2, l3, v3, lDiet, vDiet, l4, v4);
 
       // 4. Action Buttons: [ HIDE / SHOW ], [ RENAME ], [ COLOR SHIFT (10💎) ], [ RELEASE ]
       const ay = H / 2 + 175;
@@ -15427,7 +15787,7 @@ export class AviaryScene extends Phaser.Scene {
 
     this.birdText = this.add.text(W - 105, 36, '', { fontFamily: FONT, fontSize: '20px', fontStyle: 'bold', color: '#ffffff' }).setOrigin(0.5).setDepth(41);
 
-    let initialHint = 'Click the sky to drop food. Hover over coins to collect them!';
+    let initialHint = 'Click the sky to drop food. Hover over feathers to collect them!';
     if (this.challengeId === 'night_bats') {
       initialHint = 'Challenge: Vanquish all nocturnal bat waves and defeat the Vampire Bat King!';
     } else if (this.challengeId === 'predator_onslaught') {
@@ -15579,6 +15939,25 @@ export class AviaryScene extends Phaser.Scene {
     if (!this.sandbox && !free && !this.roguelikeState?.freeFood) {
       if (this.coins < FOOD_COST) return this.toast('Not enough coins!');
       this.coins -= FOOD_COST;
+      const costTag = this.add
+        .text(x, y - 14, `-${FOOD_COST} 🪶`, {
+          fontFamily: FONT,
+          fontSize: '13px',
+          fontStyle: 'bold',
+          color: '#fde047',
+          stroke: '#422006',
+          strokeThickness: 3,
+        })
+        .setOrigin(0.5)
+        .setDepth(24);
+      this.tweens.add({
+        targets: costTag,
+        y: y - 38,
+        alpha: 0,
+        duration: 550,
+        ease: 'Quad.easeOut',
+        onComplete: () => costTag.destroy(),
+      });
     }
     const qLevel = forcedQuality ?? this.quality;
     const q = Math.max(0, Math.min(2, qLevel - 1));
@@ -15641,13 +16020,18 @@ export class AviaryScene extends Phaser.Scene {
     this.refreshUi();
   }
 
-  nearestFood(x: number, y: number, gourmetOnly = false): Food | undefined {
+  nearestFood(x: number, y: number, gourmetOnly = false, forPhoenix = false): Food | undefined {
     let best: Food | undefined;
     let bd = Infinity;
     for (const f of this.foods) {
       if (f.eaten) continue;
+      if ((f as any).isSolarSpark && !forPhoenix) continue;
+      if (this.sandbox && f.isCinderAcorn && !forPhoenix) continue;
       if (gourmetOnly && f.units < 3) continue; // Toucan only eats berries
-      const d = Phaser.Math.Distance.Between(x, y, f.img.x, f.img.y);
+      let d = Phaser.Math.Distance.Between(x, y, f.img.x, f.img.y);
+      if (forPhoenix && ((f as any).isSolarSpark || f.isCinderAcorn)) {
+        d -= 600; // Phoenix strongly prioritizes its summoned Solar Sparks & Cinder Acorns!
+      }
       if (d < bd) {
         bd = d;
         best = f;
@@ -15684,10 +16068,15 @@ export class AviaryScene extends Phaser.Scene {
     // If adult (stage >= 2) eats it -> consumed by holy fire and reborn as Golden Phoenix!
     if (f.isCinderAcorn) {
       if (bird.species.key === 'phoenix') {
+        bird.fullness = 100;
         this.burst(bird.spr.x, bird.spr.y, 0xffd700, 20);
         this.burst(bird.spr.x, bird.spr.y, 0xff5722, 16);
         this.floatText(bird.spr.x, bird.spr.y - 35, '🔥 SOLAR RADIANCE! 🔥', '#ffd54f', '#d84315');
-        this.dropCoin(bird.spr.x, bird.spr.y + 15, 200, 'drop_solar_ember');
+        if (this.sandbox) {
+          this.dropGem(bird.spr.x, bird.spr.y + 15, 8, 'drop_solar_ember');
+        } else {
+          this.dropCoin(bird.spr.x, bird.spr.y + 15, 200, 'drop_solar_ember');
+        }
         return;
       }
       if (bird.stage < 2) {
@@ -16058,6 +16447,7 @@ export class AviaryScene extends Phaser.Scene {
     if (ws.worldId === 5) {
       // In World 5 boss arena, songbird deaths do NOT cause game over
       b.dead = true;
+      b.hungerBubble?.destroy();
       b.shadow?.destroy();
       b.leaveSpot();
       this.birds = this.birds.filter((o) => o !== b);
@@ -16065,6 +16455,7 @@ export class AviaryScene extends Phaser.Scene {
       return;
     }
     b.dead = true;
+    b.hungerBubble?.destroy();
     b.shadow?.destroy();
     b.leaveSpot();
     this.birds = this.birds.filter((o) => o !== b);
@@ -16206,19 +16597,22 @@ export class AviaryScene extends Phaser.Scene {
     const tex = texOverride ?? this.coinKey(value);
     const img = this.add.image(x, y, tex).setDepth(12);
     if (value < 100 && !texOverride) img.setScale(0.9);
-    this.coinList.push({
+    const coinObj: Coin = {
       img,
       value,
       landed: false,
       groundY: 596 + Math.random() * 20,
-      life: texOverride === 'drop_beetle' ? 24.0 : 5.5,
+      life: texOverride === 'drop_beetle' || texOverride === 'drop_moth' ? 24.0 : texOverride === 'drop_nectar' ? 18.0 : 5.5,
       collected: false,
       isGem: false,
-      isBeetle: texOverride === 'drop_beetle',
+      isBeetle: texOverride === 'drop_beetle' || texOverride === 'drop_moth',
       isPearl: texOverride === 'drop_pearl',
       isNectar: texOverride === 'drop_nectar',
       phase: Math.random() * 6.28,
-    });
+    };
+    (coinObj as any).isMothFood = texOverride === 'drop_moth';
+    (coinObj as any).isGoldenBeetle = texOverride === 'drop_beetle';
+    this.coinList.push(coinObj);
   }
 
   dropGem(x: number, y: number, value: number, texKey = 'gem') {
@@ -16265,6 +16659,103 @@ export class AviaryScene extends Phaser.Scene {
     this.coinList = this.coinList.filter((o) => o !== c);
   }
 
+  private flyCollectibleToBank(img: Phaser.GameObjects.Image, label: string, color: string, sparkCol: number) {
+    if (!img?.scene) return;
+    const startX = img.x;
+    const startY = img.y;
+    const bankX = 46;
+    const bankY = 676;
+
+    //Stage3D hides world coins at alpha 0.001 & depth 12 — restore crisp visibility above Stage3D & toolbar!
+    img.setVisible(true);
+    img.setAlpha(1);
+    img.setDepth(68);
+    const baseScale = Math.max(0.95, img.scaleX || 1);
+    img.setScale(baseScale * 1.18);
+
+    const ctrlX = (startX + bankX) * 0.5 - 35;
+    const ctrlY = Math.min(startY, bankY) - 90;
+    const curve = new Phaser.Curves.QuadraticBezier(
+      new Phaser.Math.Vector2(startX, startY),
+      new Phaser.Math.Vector2(ctrlX, ctrlY),
+      new Phaser.Math.Vector2(bankX, bankY)
+    );
+
+    const prog = { t: 0 };
+    let trailStep = 0;
+    this.tweens.add({
+      targets: prog,
+      t: 1,
+      duration: 430,
+      ease: 'Sine.easeInOut',
+      onUpdate: () => {
+        if (!img?.scene) return;
+        const pt = curve.getPoint(prog.t);
+        img.setPosition(pt.x, pt.y);
+        img.setScale(baseScale * (1.18 - prog.t * 0.48));
+        img.rotation += 0.14;
+        trailStep++;
+        if (trailStep % 3 === 0) {
+          const spark = this.add.circle(pt.x, pt.y, 2.8, sparkCol, 0.85).setDepth(67);
+          this.tweens.add({
+            targets: spark,
+            scale: 0.1,
+            alpha: 0,
+            duration: 220,
+            onComplete: () => spark.destroy(),
+          });
+        }
+      },
+      onComplete: () => {
+        img?.destroy();
+        if (!this.scene?.isActive()) return;
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          const sp = this.add.circle(bankX, bankY, 3.2, sparkCol, 0.95).setDepth(69);
+          this.tweens.add({
+            targets: sp,
+            x: bankX + Math.cos(a) * 20,
+            y: bankY + Math.sin(a) * 20,
+            alpha: 0,
+            scale: 0.2,
+            duration: 240,
+            onComplete: () => sp.destroy(),
+          });
+        }
+        if (this.bankBox?.scene) {
+          this.tweens.killTweensOf(this.bankBox);
+          this.bankBox.setScale(1);
+          this.tweens.add({
+            targets: this.bankBox,
+            scale: 1.13,
+            duration: 95,
+            yoyo: true,
+            ease: 'Quad.easeOut',
+          });
+        }
+        const popTxt = this.add
+          .text(85, 644, label, {
+            fontFamily: FONT,
+            fontSize: '15px',
+            fontStyle: 'bold',
+            color,
+            stroke: '#27170c',
+            strokeThickness: 3.5,
+          })
+          .setOrigin(0.5)
+          .setDepth(70);
+        this.tweens.add({
+          targets: popTxt,
+          y: 618,
+          alpha: 0,
+          duration: 620,
+          ease: 'Quad.easeOut',
+          onComplete: () => popTxt.destroy(),
+        });
+      },
+    });
+  }
+
   collectCoin(c: Coin, fx?: number, fy?: number) {
     if (c.collected) return;
     c.collected = true;
@@ -16277,7 +16768,7 @@ export class AviaryScene extends Phaser.Scene {
       this.saveSandbox();
       this.burst(c.img.x, c.img.y, 0x00f0ff, 6);
       this.floatText(x, y - 10, '+' + gemVal + ' Gems', '#7df9ff', '#004d66');
-      this.tweens.add({ targets: c.img, x: 40, y: 676, scale: 0.3, duration: 350, ease: 'Quad.easeIn', onComplete: () => c.img.destroy() });
+      this.flyCollectibleToBank(c.img, `+${gemVal} 💎`, '#7df9ff', 0x38bdf8);
     } else {
       playCoinCollectSound();
       this.coins += c.value;
@@ -16292,7 +16783,7 @@ export class AviaryScene extends Phaser.Scene {
         this.floatText(
           x,
           y - 10,
-          isAmber ? `🔶 +${c.value}c Sun Amber!` : `🦪 +${c.value}c River Pearl!`,
+          isAmber ? `🔶 +${c.value} Sun Amber!` : `🦪 +${c.value} River Pearl!`,
           isAmber ? '#f59e0b' : '#38bdf8',
           isAmber ? '#78350f' : '#0f172a',
         );
@@ -16300,17 +16791,17 @@ export class AviaryScene extends Phaser.Scene {
         this.burst(c.img.x, c.img.y, 0xf59e0b, 10);
         this.burst(c.img.x, c.img.y, 0xfbbf24, 8);
         this.burst(c.img.x, c.img.y, 0xffffff, 6);
-        this.floatText(x, y - 10, '🍯 +200c Amber Nectar!', '#f59e0b', '#78350f');
+        this.floatText(x, y - 10, '🍯 +200 Amber Nectar!', '#f59e0b', '#78350f');
       } else if (c.isBeetle) {
         this.burst(c.img.x, c.img.y, 0xf472b6, 8);
         this.burst(c.img.x, c.img.y, 0xfde047, 6);
-        this.floatText(x, y - 10, '🦋 +150c Orchid Moth!', '#f472b6', '#831843');
+        this.floatText(x, y - 10, '🦋 +150 Orchid Moth!', '#f472b6', '#831843');
       } else {
         this.burst(c.img.x, c.img.y, 0xfde047, 6);
         this.burst(c.img.x, c.img.y, 0xffffff, 4);
         this.floatText(x, y - 10, '🪶 +' + c.value, '#fef08a', '#854d0e');
       }
-      this.tweens.add({ targets: c.img, x: 40, y: 676, scale: 0.3, duration: 350, ease: 'Quad.easeIn', onComplete: () => c.img.destroy() });
+      this.flyCollectibleToBank(c.img, `+${c.value} 🪶`, '#fef08a', c.value >= 20 ? 0xfbbf24 : 0xe2e8f0);
     }
     this.refreshUi();
   }
@@ -16849,6 +17340,329 @@ export class AviaryScene extends Phaser.Scene {
     });
   }
 
+  private playEggPurchaseCelebration(pieceNum: number) {
+    const eggShop = this.shops.find((s) => s.title.text === 'Egg');
+    const ex = eggShop ? eggShop.btn.c.x : W - 200;
+    const ey = eggShop ? eggShop.btn.c.y : 676;
+
+    // 1. Energetic Insaniquarium-style Egg Card Shake & Scale Pop!
+    if (eggShop?.btn.c?.scene) {
+      const card = eggShop.btn.c;
+      this.tweens.killTweensOf(card);
+      card.setScale(1);
+      card.setRotation(0);
+      this.tweens.add({
+        targets: card,
+        scaleX: pieceNum >= 3 ? 1.24 : 1.15,
+        scaleY: pieceNum >= 3 ? 1.24 : 1.15,
+        duration: 110,
+        yoyo: true,
+        ease: 'Back.easeOut',
+      });
+      this.tweens.add({
+        targets: card,
+        rotation: { from: -0.14, to: 0.14 },
+        duration: 65,
+        yoyo: true,
+        repeat: pieceNum >= 3 ? 5 : 3,
+        onComplete: () => card.setRotation(0),
+      });
+    }
+
+    // 2. Expanding Golden Shockwave Halo around the Egg Card
+    const ring = this.add
+      .circle(ex, ey, 22, 0x000000, 0)
+      .setStrokeStyle(4, pieceNum >= 3 ? 0xfef08a : 0xfbbf24, 0.95)
+      .setDepth(72);
+    this.tweens.add({
+      targets: ring,
+      scale: pieceNum >= 3 ? 3.8 : 2.6,
+      alpha: 0,
+      duration: 480,
+      ease: 'Cubic.easeOut',
+      onComplete: () => ring.destroy(),
+    });
+
+    // 3. Fountain of 3D Golden Feathers & Shimmering Shell Sparkles!
+    const count = pieceNum >= 3 ? 20 : 12;
+    for (let i = 0; i < count; i++) {
+      const ang = -Math.PI * 0.15 - Math.random() * Math.PI * 0.7;
+      const dist = 55 + Math.random() * (pieceNum >= 3 ? 130 : 85);
+      const isFeather = i % 3 === 0 && this.textures.exists('feather_gold');
+      const pObj = isFeather
+        ? this.add.image(ex, ey - 10, 'feather_gold').setScale(0.58).setDepth(73)
+        : this.add.circle(ex, ey - 10, 3.5 + Math.random() * 2.5, i % 2 === 0 ? 0xfde047 : 0xffffff, 0.95).setDepth(73);
+      this.tweens.add({
+        targets: pObj,
+        x: ex + Math.cos(ang) * dist,
+        y: ey + Math.sin(ang) * dist - 20,
+        rotation: (Math.random() - 0.5) * 3.5,
+        scale: 0.1,
+        alpha: 0,
+        duration: 520 + Math.random() * 240,
+        ease: 'Cubic.easeOut',
+        onComplete: () => pObj.destroy(),
+      });
+    }
+  }
+
+  private renderSanctuaryVictoryModal(opts: {
+    badge: string;
+    title: string;
+    subtitle: string;
+    showcaseKey: string;
+    companionName?: string;
+    companionRole?: string;
+    companionDesc?: string;
+    gemBonus: number;
+    primaryLabel: string;
+    onPrimary: () => void;
+    secondaryLabel?: string;
+    onSecondary?: () => void;
+  }) {
+    this.clearActiveTutorial(true);
+    this.victoryShowcase3D?.destroy();
+    this.victoryShowcase3D = undefined;
+
+    const dim = this.add.rectangle(W / 2, H / 2, W, H, 0x060b14, 0.78).setDepth(160).setInteractive();
+    const root = this.add.container(W / 2, H / 2).setDepth(162);
+    root.setScale(0.88);
+    root.setAlpha(0);
+    this.tweens.add({
+      targets: root,
+      scale: 1,
+      alpha: 1,
+      duration: 320,
+      ease: 'Back.easeOut',
+    });
+
+    // Rotating Golden Sunburst Rays behind the Victory Card
+    const rays = this.add.graphics().setDepth(161);
+    rays.setPosition(W / 2, H / 2 - 40);
+    for (let i = 0; i < 14; i++) {
+      const a0 = (i / 14) * Math.PI * 2;
+      const a1 = a0 + 0.13;
+      rays.fillStyle(0xfbbf24, 0.11);
+      rays.beginPath();
+      rays.moveTo(0, 0);
+      rays.lineTo(Math.cos(a0) * 430, Math.sin(a0) * 430);
+      rays.lineTo(Math.cos(a1) * 430, Math.sin(a1) * 430);
+      rays.closePath();
+      rays.fillPath();
+    }
+    this.tweens.add({
+      targets: rays,
+      rotation: Math.PI * 2,
+      duration: 24000,
+      repeat: -1,
+    });
+
+    const cardW = 760;
+    const cardH = 476;
+    const g = this.add.graphics();
+    // Drop shadow
+    g.fillStyle(0x000000, 0.55);
+    g.fillRoundedRect(-cardW / 2 + 6, -cardH / 2 + 10, cardW, cardH, 24);
+    // Rich woodland mahogany & dark slate frame
+    g.fillStyle(0x1e1b18, 0.97);
+    g.fillRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 24);
+    g.fillStyle(0x0f172a, 0.95);
+    g.fillRoundedRect(-cardW / 2 + 10, -cardH / 2 + 10, cardW - 20, cardH - 20, 18);
+    g.lineStyle(3.5, 0xf59e0b, 1);
+    g.strokeRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 24);
+    g.lineStyle(1.5, 0xfde68a, 0.45);
+    g.strokeRoundedRect(-cardW / 2 + 10, -cardH / 2 + 10, cardW - 20, cardH - 20, 18);
+
+    // Top Ribbon Crest
+    g.fillStyle(0x78350f, 1);
+    g.fillRoundedRect(-170, -cardH / 2 - 18, 340, 36, 18);
+    g.lineStyle(2, 0xfde047, 1);
+    g.strokeRoundedRect(-170, -cardH / 2 - 18, 340, 36, 18);
+    root.add(g);
+
+    const badgeTxt = this.add
+      .text(0, -cardH / 2, opts.badge, {
+        fontFamily: FONT,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#fef08a',
+        letterSpacing: 1.2,
+      })
+      .setOrigin(0.5);
+
+    const titleTxt = this.add
+      .text(0, -cardH / 2 + 48, opts.title, {
+        fontFamily: FONT,
+        fontSize: '32px',
+        fontStyle: 'bold',
+        color: '#fde047',
+        stroke: '#451a03',
+        strokeThickness: 5,
+      })
+      .setOrigin(0.5);
+
+    const subTxt = this.add
+      .text(0, -cardH / 2 + 82, opts.subtitle, {
+        fontFamily: FONT,
+        fontSize: '14.5px',
+        color: '#cbd5e1',
+      })
+      .setOrigin(0.5);
+    root.add([badgeTxt, titleTxt, subTxt]);
+
+    // Center Showcase Area: Left 3D Live Companion Pedestal + Right Companion Dossier & Stage Stats
+    const leftX = -195;
+    const centerY = -8;
+    const podG = this.add.graphics();
+    podG.fillStyle(0x1e293b, 0.9);
+    podG.fillRoundedRect(leftX - 132, centerY - 102, 264, 204, 16);
+    podG.lineStyle(2, 0x38bdf8, 0.7);
+    podG.strokeRoundedRect(leftX - 132, centerY - 102, 264, 204, 16);
+    root.add(podG);
+
+    // Mount live rotating 3D PetShowcase3D!
+    const showcase = new PetShowcase3D(this, W / 2 + leftX, H / 2 + centerY - 4, 248, 186, 166);
+    showcase.setPet(opts.showcaseKey, false);
+    showcase.update(0.03);
+    this.victoryShowcase3D = showcase;
+
+    // Right Dossier Box
+    const rightX = -32;
+    const rightW = 372;
+    const infoG = this.add.graphics();
+    infoG.fillStyle(0x172033, 0.92);
+    infoG.fillRoundedRect(rightX, centerY - 102, rightW, 132, 14);
+    infoG.lineStyle(1.5, 0xfbbf24, 0.65);
+    infoG.strokeRoundedRect(rightX, centerY - 102, rightW, 132, 14);
+    root.add(infoG);
+
+    if (opts.companionName) {
+      const rescueTag = this.add.text(rightX + 18, centerY - 88, '✨ NEW COMPANION RESCUED!', {
+        fontFamily: FONT,
+        fontSize: '11.5px',
+        fontStyle: 'bold',
+        color: '#4ade80',
+      });
+      const pName = this.add.text(rightX + 18, centerY - 66, `${opts.companionName} — ${opts.companionRole ?? 'Ally'}`, {
+        fontFamily: FONT,
+        fontSize: '19px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+      });
+      const pDesc = this.add.text(rightX + 18, centerY - 36, `“${opts.companionDesc ?? ''}”`, {
+        fontFamily: FONT,
+        fontSize: '13px',
+        color: '#e2e8f0',
+        wordWrap: { width: rightW - 36 },
+        lineSpacing: 3,
+      });
+      root.add([rescueTag, pName, pDesc]);
+    } else {
+      const clearTag = this.add.text(rightX + 18, centerY - 82, '🌟 SANCTUARY FLOCK THRIVING!', {
+        fontFamily: FONT,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#4ade80',
+      });
+      const clearDesc = this.add.text(
+        rightX + 18,
+        centerY - 52,
+        'All 3 Sanctuary Egg pieces were assembled! Your rescued flock is ready to journey deeper into the canopy.',
+        {
+          fontFamily: FONT,
+          fontSize: '13.5px',
+          color: '#e2e8f0',
+          wordWrap: { width: rightW - 36 },
+          lineSpacing: 4,
+        }
+      );
+      root.add([clearTag, clearDesc]);
+    }
+
+    // Stats Ribbon (Time • Flock • Feathers • Gem Bonus)
+    const mins = Math.floor(this.stagePlayTime / 60);
+    const secs = Math.floor(this.stagePlayTime % 60)
+      .toString()
+      .padStart(2, '0');
+    const livingFlock = this.birds.filter((b) => !b.dead).length;
+    const statsPills: [string, string, string][] = [
+      ['⏱️ TIME', `${mins}:${secs}`, '#cbd5e1'],
+      ['🕊️ FLOCK', `${livingFlock}`, '#86efac'],
+      ['🪶 BANK', `${this.coins}`, '#fde047'],
+      ['💎 REWARD', `+${opts.gemBonus} Gems`, '#38bdf8'],
+    ];
+    const pillW = (rightW - 18) / 4;
+    statsPills.forEach(([lbl, val, col], idx) => {
+      const px = rightX + idx * (pillW + 6);
+      const py = centerY + 42;
+      const pg = this.add.graphics();
+      pg.fillStyle(0x0f172a, 0.95);
+      pg.fillRoundedRect(px, py, pillW, 58, 10);
+      pg.lineStyle(1, 0x334155, 0.9);
+      pg.strokeRoundedRect(px, py, pillW, 58, 10);
+      const lt = this.add
+        .text(px + pillW / 2, py + 16, lbl, {
+          fontFamily: FONT,
+          fontSize: '10px',
+          fontStyle: 'bold',
+          color: '#94a3b8',
+        })
+        .setOrigin(0.5);
+      const vt = this.add
+        .text(px + pillW / 2, py + 38, val, {
+          fontFamily: FONT,
+          fontSize: '13.5px',
+          fontStyle: 'bold',
+          color: col,
+        })
+        .setOrigin(0.5);
+      root.add([pg, lt, vt]);
+    });
+
+    // Action Buttons Row
+    const cleanupAndRun = (fn: () => void) => {
+      playButtonClickSound();
+      this.victoryShowcase3D?.destroy();
+      this.victoryShowcase3D = undefined;
+      rays.destroy();
+      dim.destroy();
+      root.destroy();
+      fn();
+    };
+
+    const makeActionBtn = (bx: number, by: number, bw: number, bh: number, label: string, primary: boolean, onClick: () => void) => {
+      const bc = this.add.container(bx, by);
+      const bgBtn = this.add.graphics();
+      bgBtn.fillStyle(primary ? 0x16a34a : 0x334155, 1);
+      bgBtn.fillRoundedRect(-bw / 2, -bh / 2, bw, bh, 14);
+      bgBtn.lineStyle(2.5, primary ? 0x86efac : 0x94a3b8, 1);
+      bgBtn.strokeRoundedRect(-bw / 2, -bh / 2, bw, bh, 14);
+      const bt = this.add
+        .text(0, 0, label, {
+          fontFamily: FONT,
+          fontSize: primary ? '20px' : '16px',
+          fontStyle: 'bold',
+          color: '#ffffff',
+          stroke: primary ? '#052e16' : '#0f172a',
+          strokeThickness: 3,
+        })
+        .setOrigin(0.5);
+      bc.add([bgBtn, bt]);
+      bc.setSize(bw, bh).setInteractive({ useHandCursor: true });
+      bc.on('pointerover', () => this.tweens.add({ targets: bc, scale: 1.05, duration: 100 }));
+      bc.on('pointerout', () => this.tweens.add({ targets: bc, scale: 1.0, duration: 100 }));
+      bc.on('pointerdown', () => cleanupAndRun(onClick));
+      root.add(bc);
+    };
+
+    if (opts.secondaryLabel && opts.onSecondary) {
+      makeActionBtn(-105, cardH / 2 - 54, 250, 54, opts.primaryLabel, true, opts.onPrimary);
+      makeActionBtn(145, cardH / 2 - 54, 190, 54, opts.secondaryLabel, false, opts.onSecondary);
+    } else {
+      makeActionBtn(0, cardH / 2 - 54, 280, 56, opts.primaryLabel, true, opts.onPrimary);
+    }
+  }
+
   private win() {
     if (this.sandbox || this.testSandbox) return;
     this.ended = true;
@@ -16857,7 +17671,6 @@ export class AviaryScene extends Phaser.Scene {
       this.endTimeTrial();
       return;
     }
-    if (this.sandbox) return;
 
     if (this.level === 5) unlockAchievement('world1_clear', this);
     if (this.level === 10) unlockAchievement('world2_clear', this);
@@ -16872,27 +17685,26 @@ export class AviaryScene extends Phaser.Scene {
     this.gems += gemBonus;
 
     const pet = PETS[this.level - 1];
-    const lines = pet
-      ? [
-          `${ws.label} Complete! Rescued Companion:`,
-          `${pet.name} the ${pet.role}:`,
-          `“${pet.desc}”`,
-          `+${gemBonus} Gems earned!`,
-        ]
-      : [
-          `Stage cleared! All egg pieces assembled.`,
-          `Get ready for ${ws.world.name} Stage ${ws.stageNum + 1}!`,
-          `+${gemBonus} Gems earned!`,
-        ];
 
-    this.time.delayedCall(600, () => {
+    this.time.delayedCall(380, () => {
       AviaryScene.suspendedGame = undefined;
       patchSave({ suspendedSession: undefined });
-      this.overlay(ws.isLastStageOfWorld ? `World ${ws.worldId} Conquered!` : `${ws.label} Complete!`, lines, '#ffe45e');
-      if (pet) this.add.image(W / 2, 405, 'pet_' + pet.key).setDepth(72).setScale(1.2);
-      this.bigButton(ws.isLastStageOfWorld ? 'NEXT WORLD' : 'NEXT STAGE', 495, () =>
-        this.scene.start('Menu', { level: this.level + 1 })
-      );
+      this.renderSanctuaryVictoryModal({
+        badge: ws.isLastStageOfWorld ? `★ WORLD ${ws.worldId} CONQUERED ★` : `★ ${ws.label.toUpperCase()} CLEARED ★`,
+        title: ws.isLastStageOfWorld ? `World ${ws.worldId} Complete!` : `${ws.label}: ${ws.stage.name}`,
+        subtitle: pet
+          ? `Sanctuary Egg hatched! A loyal new companion joins your expedition.`
+          : `All 3 Sanctuary Egg pieces assembled! Onward to ${ws.world.name} Stage ${ws.stageNum + 1}.`,
+        showcaseKey: pet ? pet.key : 'robin',
+        companionName: pet?.name,
+        companionRole: pet?.role,
+        companionDesc: pet?.desc,
+        gemBonus,
+        primaryLabel: ws.isLastStageOfWorld ? 'NEXT WORLD ▶' : 'NEXT STAGE ▶',
+        onPrimary: () => this.scene.start('Menu', { level: this.level + 1 }),
+        secondaryLabel: 'MAIN MENU',
+        onSecondary: () => this.scene.start('Menu'),
+      });
     });
   }
 
@@ -16910,32 +17722,21 @@ export class AviaryScene extends Phaser.Scene {
     patchSave({ level: nextLevel, gems: this.gems + gemBonus });
     this.gems += gemBonus;
 
-    this.time.delayedCall(700, () => {
+    this.time.delayedCall(550, () => {
       AviaryScene.suspendedGame = undefined;
       patchSave({ suspendedSession: undefined });
-
-      const lines = [
-        'TITANORAPTOR HAS BEEN VANQUISHED!',
-        'All 20 companions fought heroically side-by-side!',
-        'The prehistoric dinosaur ancestor slumbers once more in the earth.',
-        'You have conquered all 5 worlds of Insaterrarium!',
-        '🏆 Master of the Aviary Trophy Unlocked!',
-        '+100 GEMS BONUS REWARD EARNED!',
-      ];
-
-      this.overlay('GRAND FINALE CONQUERED!', lines, '#ffd700');
-      const trophy = this.add.image(W / 2, 400, 'master_trophy').setDepth(72).setScale(1.4);
-      this.tweens.add({
-        targets: trophy,
-        scale: 1.6,
-        yoyo: true,
-        repeat: -1,
-        duration: 700,
+      this.renderSanctuaryVictoryModal({
+        badge: '👑 GRAND FINALE CONQUERED',
+        title: 'TITANORAPTOR VANQUISHED!',
+        subtitle: 'All companions fought heroically side-by-side — you are Master of the Aviary!',
+        showcaseKey: 'phoenix_chick',
+        companionName: 'Master of the Sanctuary',
+        companionRole: 'All 5 Worlds Cleared',
+        companionDesc: 'The prehistoric apex predator slumbers once more, and the skies are forever safe.',
+        gemBonus,
+        primaryLabel: 'RETURN TO MENU ▶',
+        onPrimary: () => this.scene.start('Menu', { level: 17 }),
       });
-
-      this.bigButton('RETURN TO MENU', 495, () =>
-        this.scene.start('Menu', { level: 17 })
-      );
     });
   }
 
@@ -17148,8 +17949,9 @@ export class AviaryScene extends Phaser.Scene {
       return;
     }
     this.time.delayedCall(800, () => {
+      this.clearActiveTutorial(true);
       this.overlay('Game Over', customLines ?? ['All of your birds are gone.', 'Keep them fed and chase off predators!'], '#ff8a80');
-      this.bigButton('TRY AGAIN', 460, () => {
+      this.bigButton('TRY AGAIN', 436, () => {
         if (this.challengeId) {
           this.scene.restart({ challengeId: this.challengeId, pets: this.petKeys });
         } else {
@@ -17173,6 +17975,9 @@ export class AviaryScene extends Phaser.Scene {
             });
           }
         }
+      });
+      this.bigButton('MAIN MENU', 502, () => {
+        this.scene.start('Menu', this.challengeId ? { view: 'challenges' } : undefined);
       });
     });
   }
@@ -17967,6 +18772,23 @@ export class AviaryScene extends Phaser.Scene {
     if (this.ended || this.modal || this.gamePaused) {
       this.stage3D?.update(dt);
       this.shopHabitat3D?.update(dt);
+      this.victoryShowcase3D?.update(dt);
+      return;
+    }
+
+    if (this.activeTutorial) {
+      this.updateActiveTutorial(dt);
+      this.stage3D?.update(0);
+      this.shopHabitat3D?.update(0);
+      return;
+    }
+
+    this.stagePlayTime += dt;
+    this.tutCooldown = Math.max(0, this.tutCooldown - dt);
+    if (this.tutCooldown <= 0 && this.checkTutorialTriggers()) {
+      this.updateActiveTutorial(0.016);
+      this.stage3D?.update(0);
+      this.shopHabitat3D?.update(0);
       return;
     }
 
@@ -18264,7 +19086,12 @@ export class AviaryScene extends Phaser.Scene {
         );
         this.waveTimer = this.challengeId === 'night_bats' ? 14 : this.challengeId === 'predator_onslaught' ? 12 : this.challengeId === 'boss_rush' ? 10 : d.waveInterval + Math.random() * 6;
       } else if (d.firstWaveDelay < 90000 || !!this.challengeId) {
-        this.waveTimer -= dt;
+        // In Stage 1-1 tutorial, gate the Scout Hawk wave until AFTER the player buys Egg Piece 1!
+        if (this.level === 1 && !this.challengeId && !this.roguelike && !this.sandbox && this.eggs < 1) {
+          this.waveTimer = 5.0;
+        } else {
+          this.waveTimer -= dt;
+        }
         if (this.waveTimer <= 0) {
           let enemies: WaveEnemy[] = [];
           if (this.challengeId === 'night_bats') {
@@ -18849,6 +19676,10 @@ export class AviaryScene extends Phaser.Scene {
       }
     }
 
+    if (this.feedMiniMenuOpen || this.sandbox) {
+      this.syncLiveFeedMiniMenu();
+    }
+
     this.stage3D?.update(worldDt, dt);
     this.shopHabitat3D?.update(dt);
   }
@@ -19063,6 +19894,413 @@ export class AviaryScene extends Phaser.Scene {
             }
           }
         }
+      }
+    }
+  }
+
+  // ---------- Contextual Zoom & Freeze Tutorial (Stage 1-1 + Lower-Bar Shop Unlocks) ----------
+  private isTutorialEnabled(): boolean {
+    return (
+      !this.sandbox &&
+      !this.testSandbox &&
+      !this.timeTrial &&
+      !this.challengeId &&
+      !this.roguelike &&
+      !this.tutorialSkipped &&
+      !this.ended
+    );
+  }
+
+  private getSeenShopUnlocks(): Set<string> {
+    try {
+      const raw = localStorage.getItem('aviary_seen_shop_unlocks_v1');
+      if (raw) return new Set(JSON.parse(raw));
+    } catch {}
+    return new Set<string>();
+  }
+
+  private markShopUnlockSeen(title: string) {
+    const set = this.getSeenShopUnlocks();
+    set.add(title);
+    try {
+      localStorage.setItem('aviary_seen_shop_unlocks_v1', JSON.stringify([...set]));
+    } catch {}
+  }
+
+  private checkTutorialTriggers(): boolean {
+    if (!this.isTutorialEnabled()) return false;
+
+    const inCombat = this.predators.some((p) => !p.dying && p.kind !== 'glutton');
+
+    // Stage 1-1 Guided Progression:
+    // 1) Feeding -> 2) Growth -> 3) Feather Drop -> 4) Egg -> [Buy Egg 1] -> 5) Hawk!
+    if (this.level === 1) {
+      // Step 1: Feeding (First Hungry Bird)
+      if (!this.tutSeen.has('hungry')) {
+        if (this.stagePlayTime > 2.0) {
+          const hungryBird = this.birds.find((b) => !b.dead && !b.hidden && b.fullness <= 52);
+          if (hungryBird) {
+            this.startTutorialStep(
+              'hungry',
+              hungryBird.spr.x,
+              hungryBird.spr.y,
+              1.36,
+              0xfbbf24,
+              '🌱 YOUR CHICK IS HUNGRY!',
+              'Hungry birds show an overhead ▼ arrow (White → Yellow → Red as hunger worsens)! Click near your chick to drop a Seed (5 🪶)!'
+            );
+            return true;
+          }
+        }
+        return false;
+      }
+
+      // Step 2: Growth (Chick grows into Fledgling)
+      if (!this.tutSeen.has('fledgling')) {
+        const fledg = this.birds.find((b) => !b.dead && !b.hidden && b.stage >= 1);
+        if (fledg) {
+          this.startTutorialStep(
+            'fledgling',
+            fledg.spr.x,
+            fledg.spr.y,
+            1.32,
+            0x4ade80,
+            '🐥 YOUR CHICK GREW!',
+            'Well-fed chicks grow into Fledglings! Grown birds produce valuable Feathers and unlock new items in the lower bar! [Click anywhere]'
+          );
+          return true;
+        }
+        return false;
+      }
+
+      // Step 3: Feather Drop (hover to scoop into Bank!)
+      if (!this.tutSeen.has('coin')) {
+        const coin = this.coinList.find((c) => !c.collected && !c.isBeetle && !c.isNectar && (c.landed || c.img.y >= 400));
+        if (coin) {
+          this.startTutorialStep(
+            'coin',
+            coin.img.x,
+            coin.img.y,
+            1.38,
+            0xfacc15,
+            '🪶 FEATHER DROPPED!',
+            'Feathers are your sanctuary currency! Simply hover your cursor over the Feather to scoop it into your Bank!',
+            { targetCoin: coin }
+          );
+          return true;
+        }
+        return false;
+      }
+
+      // Step 4: Sanctuary Egg (right after Feather Drop, zooms onto Egg card!)
+      if (!this.tutSeen.has('egg_piece')) {
+        const eggShop = this.shops.find((s) => s.title.text === 'Egg');
+        if (eggShop && (eggShop.unlocked ? eggShop.unlocked() : true)) {
+          const canBuyNow = this.eggs === 0 && this.coins >= eggShop.cost();
+          this.startTutorialStep(
+            'egg_piece',
+            eggShop.btn.c.x,
+            eggShop.btn.c.y,
+            1.38,
+            0x38bdf8,
+            '🥚 SANCTUARY EGG UNLOCKED!',
+            canBuyNow
+              ? 'Buy all 3 Egg Pieces to fill the Sanctuary Egg & rescue a Companion Pet! Click the Egg card now to buy Piece 1/3!'
+              : `Save up ${eggShop.cost()} 🪶 and buy all 3 Egg Pieces here to fill the Sanctuary Egg & rescue a Companion Pet! [Click anywhere]`
+          );
+          return true;
+        }
+        return false;
+      }
+
+      // Step 5: Hawk Spawn (gated until AFTER you buy your first Egg piece!)
+      if (!this.tutSeen.has('enemy') && this.eggs >= 1) {
+        const pr = this.predators.find(
+          (p) => !p.dying && p.kind !== 'glutton' && p.spr.x >= 125 && p.spr.x <= W - 125 && p.spr.y >= 80 && p.spr.y <= 530
+        );
+        if (pr) {
+          this.startTutorialStep(
+            'enemy',
+            pr.spr.x,
+            pr.spr.y,
+            1.36,
+            0xef4444,
+            '⚠️ PREDATOR ATTACK!',
+            'A Scout Hawk is hunting your flock! Click directly on the Hawk repeatedly to fire your weapon and drive it away!',
+            { targetPred: pr }
+          );
+          return true;
+        }
+      }
+    }
+
+    // Lower-Bar Shop Unlock Spotlights (explains every newly unlocked lower-bar button!)
+    if (!inCombat && (this.level > 1 || (this.eggs >= 1 && this.tutSeen.has('enemy')))) {
+      const shopDescriptions: Record<string, [string, string]> = {
+        'Food Quality': [
+          '🌿 FOOD QUALITY UNLOCKED!',
+          'Upgrades your seeds into richer Maple Seeds & Superfood Grubs that restore more hunger and grow birds faster!',
+        ],
+        'More Food': [
+          '🌾 MORE FOOD UNLOCKED!',
+          'Increases how many seeds you can drop in the air at once so feeding a big flock is effortless!',
+        ],
+        Slingshot: [
+          '🎯 WEAPON UPGRADE UNLOCKED!',
+          'Upgrades your weapon power so fewer clicks repel dangerous canopy predators!',
+        ],
+        Falcon: [
+          '🦅 GUARDIAN FALCON UNLOCKED!',
+          'Adopts a fierce carnivore raptor that drops high-value chests! Keep Feeder Chicks stocked for it to hunt.',
+        ],
+        Mama: [
+          '🕊️ MAMA DOVE UNLOCKED!',
+          'Nurturing flock mother that incubates woven branch nests to hatch free new chicks!',
+        ],
+        'Tree Creeper': [
+          '🦎 TREE CREEPER UNLOCKED!',
+          'Nimble bark-climber that patrols tree trunks and drops valuable River Pearls!',
+        ],
+        Toucan: [
+          '🦜 RAINBOW TOUCAN UNLOCKED!',
+          'Exotic canopy bird with a hearty appetite that drops rich tropical treasures!',
+        ],
+        'Cinder Gecko': [
+          '🔥 CINDER GECKO UNLOCKED!',
+          'Warm-blooded volcanic lizard that climbs branches and drops radiant Sun Amber!',
+        ],
+        'Sugar Glider': [
+          '🐿️ SUGAR GLIDER UNLOCKED!',
+          'Acrobatic glider that swoops between branches and harvests sweet Amber Nectar!',
+        ],
+      };
+
+      const seenUnlocks = this.getSeenShopUnlocks();
+      for (const s of this.shops) {
+        const sTitle = s.title.text;
+        const info = shopDescriptions[sTitle];
+        if (!info) continue;
+        if (seenUnlocks.has(sTitle) || this.tutSeen.has(`shop_${sTitle}`)) continue;
+        const isUnlocked = s.unlocked ? s.unlocked() : true;
+        if (isUnlocked) {
+          this.markShopUnlockSeen(sTitle);
+          const canAfford = s.enabled() && this.coins >= s.cost();
+          this.startTutorialStep(
+            `shop_${sTitle}`,
+            s.btn.c.x,
+            s.btn.c.y,
+            1.38,
+            0xfbbf24,
+            info[0],
+            `${info[1]} ${canAfford ? '[Click card to buy, or click anywhere]' : '[Click anywhere to continue]'}`,
+            { targetShopTitle: sTitle }
+          );
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private startTutorialStep(
+    id: string,
+    focusX: number,
+    focusY: number,
+    zoom: number,
+    color: number,
+    title: string,
+    desc: string,
+    extra: { targetCoin?: Coin; targetPred?: Predator; targetShopTitle?: string } = {}
+  ) {
+    this.clearActiveTutorial(true);
+    this.tutSeen.add(id);
+
+    const cam = this.cameras.main;
+    if (zoom > 1.01) {
+      const halfW = W / (2 * zoom);
+      const halfH = H / (2 * zoom);
+      const cx = Phaser.Math.Clamp(focusX, halfW, W - halfW);
+      const cy = Phaser.Math.Clamp(focusY, halfH, H - halfH);
+      cam.zoomTo(zoom, 300, 'Cubic.easeOut', true);
+      cam.pan(cx, cy, 300, 'Cubic.easeOut', true);
+    }
+
+    const ringGfx = this.add.graphics().setDepth(1040);
+    const card = this.add.container(W / 2, 86).setDepth(1050);
+
+    const cardW = 640;
+    const cardH = 98;
+    const bg = this.add.graphics();
+    bg.fillStyle(0x0f172a, 0.94);
+    bg.fillRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 16);
+    bg.lineStyle(2.5, color, 1);
+    bg.strokeRoundedRect(-cardW / 2, -cardH / 2, cardW, cardH, 16);
+
+    const hexCol = '#' + color.toString(16).padStart(6, '0');
+    const tTxt = this.add
+      .text(0, -24, title, {
+        fontFamily: FONT,
+        fontSize: '19px',
+        fontStyle: 'bold',
+        color: hexCol,
+        stroke: '#020617',
+        strokeThickness: 3,
+      })
+      .setOrigin(0.5);
+
+    const dTxt = this.add
+      .text(0, 12, desc, {
+        fontFamily: FONT,
+        fontSize: '13.5px',
+        color: '#f1f5f9',
+        align: 'center',
+        wordWrap: { width: cardW - 44 },
+      })
+      .setOrigin(0.5);
+
+    const skipTxt = this.add
+      .text(cardW / 2 - 14, -cardH / 2 + 14, 'Skip Tutorials ✕', {
+        fontFamily: FONT,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#94a3b8',
+      })
+      .setOrigin(1, 0.5);
+
+    card.add([bg, tTxt, dTxt, skipTxt]);
+
+    this.activeTutorial = {
+      id,
+      focusX,
+      focusY,
+      zoom,
+      color,
+      targetCoin: extra.targetCoin,
+      targetPred: extra.targetPred,
+      targetShopTitle: extra.targetShopTitle,
+      ringGfx,
+      card,
+      pulseT: 0,
+    };
+  }
+
+  private updateActiveTutorial(dt: number) {
+    const tut = this.activeTutorial;
+    if (!tut) return;
+    tut.pulseT += dt * 4.2;
+
+    // Hover-to-collect during the Feather tutorial (no click needed!)
+    if (tut.id === 'coin' && tut.targetCoin) {
+      if (tut.targetCoin.collected) {
+        this.clearActiveTutorial(false);
+        return;
+      }
+      const ptr = this.input.activePointer;
+      if (ptr && tut.pulseT > 0.35) {
+        const wp = this.cameras.main.getWorldPoint(ptr.x, ptr.y);
+        const dist = Phaser.Math.Distance.Between(wp.x, wp.y, tut.focusX, tut.focusY);
+        if (dist < 56) {
+          this.collectCoin(tut.targetCoin, tut.focusX, tut.focusY);
+          this.clearActiveTutorial(false);
+          return;
+        }
+      }
+    }
+
+    const cam = this.cameras.main;
+    const z = cam.zoom || 1;
+    const placeBottom = tut.focusY < H * 0.44;
+    const cy = placeBottom ? cam.worldView.bottom - 68 / z : cam.worldView.top + 68 / z;
+    tut.card.setPosition(cam.worldView.centerX, cy);
+    tut.card.setScale(1 / z);
+
+    const g = tut.ringGfx;
+    g.clear();
+    const r = 52 + Math.sin(tut.pulseT) * 7;
+    g.lineStyle(3.5 / z, tut.color, 0.95);
+    g.strokeCircle(tut.focusX, tut.focusY, r);
+    g.lineStyle(1.8 / z, 0xffffff, 0.7);
+    g.strokeCircle(tut.focusX, tut.focusY, r + 9);
+  }
+
+  private handleTutorialClick(p: Phaser.Input.Pointer) {
+    const tut = this.activeTutorial;
+    if (!tut) return;
+
+    const cam = this.cameras.main;
+    const z = cam.zoom || 1;
+    const wx = p.worldX;
+    const wy = p.worldY;
+
+    // Check if player clicked "Skip Tutorials ✕" in top-right of card
+    const localX = (wx - tut.card.x) * z;
+    const localY = (wy - tut.card.y) * z;
+    if (localX > 180 && localX <= 325 && localY >= -52 && localY <= -18) {
+      this.tutorialSkipped = true;
+      this.clearActiveTutorial(false);
+      return;
+    }
+
+    if (tut.id === 'hungry') {
+      const dropX = Phaser.Math.Clamp(wx, 60, W - 60);
+      const dropY = Phaser.Math.Clamp(wy, 70, 545);
+      this.dropFood(dropX, dropY, this.coins < FOOD_COST);
+      this.clearActiveTutorial(false);
+    } else if (tut.id === 'coin') {
+      if (tut.targetCoin && !tut.targetCoin.collected) {
+        this.collectCoin(tut.targetCoin, tut.targetCoin.img.x, tut.targetCoin.img.y);
+      }
+      this.clearActiveTutorial(false);
+    } else if (tut.id === 'egg_piece') {
+      const eggShop = this.shops.find((s) => s.title.text === 'Egg');
+      if (eggShop && this.eggs === 0 && Phaser.Math.Distance.Between(wx, wy, eggShop.btn.c.x, eggShop.btn.c.y) < 82) {
+        const unlocked = eggShop.unlocked ? eggShop.unlocked() : true;
+        if (unlocked && eggShop.enabled() && this.coins >= eggShop.cost()) {
+          playShopBuySound();
+          eggShop.buy();
+          this.refreshUi();
+        }
+      }
+      this.clearActiveTutorial(false);
+    } else if (tut.id === 'enemy') {
+      const pr = tut.targetPred;
+      if (pr && !pr.dying) {
+        const dist = Phaser.Math.Distance.Between(wx, wy, pr.spr.x, pr.spr.y);
+        if (dist > pr.radius + 95) {
+          // Guide player to click right on the Hawk!
+          this.burst(pr.spr.x, pr.spr.y, 0xef4444, 6);
+          return;
+        }
+        pr.hit(WEAPON_DMG[this.weapon], pr.spr.x, pr.spr.y);
+        playWeaponSound(this.weapon);
+        this.playAttackFx(this.weapon, pr.spr.x, pr.spr.y, pr);
+      }
+      this.clearActiveTutorial(false);
+    } else {
+      this.clearActiveTutorial(false);
+    }
+  }
+
+  private clearActiveTutorial(instant: boolean) {
+    if (this.activeTutorial) {
+      this.activeTutorial.ringGfx.destroy();
+      this.activeTutorial.card.destroy();
+      this.activeTutorial = undefined;
+      if (!instant) {
+        this.tutCooldown = 1.6;
+      }
+    }
+    const cam = this.cameras?.main;
+    if (cam) {
+      cam.zoomEffect?.reset();
+      cam.panEffect?.reset();
+      if (instant) {
+        cam.setZoom(1);
+        cam.centerOn(W / 2, H / 2);
+      } else {
+        cam.zoomTo(1, 260, 'Cubic.easeOut', true);
+        cam.pan(W / 2, H / 2, 260, 'Cubic.easeOut', true);
       }
     }
   }

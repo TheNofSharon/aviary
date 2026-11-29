@@ -64,15 +64,15 @@ export class LogbookUI {
     this.container.add(bookGfx);
 
     // Top Header
-    const titleText = scene.add.text(frameX + 28, frameY + 22, '📖 AVIARY LOGBOOK & FIELD GUIDE', {
+    const titleText = scene.add.text(frameX + 24, frameY + 18, '📖 AVIARY LOGBOOK & FIELD GUIDE', {
       fontFamily: FONT,
-      fontSize: '22px',
+      fontSize: '20px',
       fontStyle: 'bold',
       color: '#ffd54f',
     });
-    const subText = scene.add.text(frameX + 28, frameY + 46, 'Comprehensive dossier of flock species, rescued companion allies, and canopy predators', {
+    const subText = scene.add.text(frameX + 24, frameY + 43, 'Dossier of flock species, companion allies & canopy predators', {
       fontFamily: FONT,
-      fontSize: '12px',
+      fontSize: '11.5px',
       color: '#cbd5e1',
     });
     this.container.add([titleText, subText]);
@@ -231,12 +231,31 @@ export class LogbookUI {
       let icon: Phaser.GameObjects.GameObject;
       const spriteKey = (item as any).spriteKey;
       if (this.scene.textures.exists(spriteKey)) {
-        const img = this.scene.add.image(38, cardH / 2, spriteKey);
+        const avatarC = this.scene.add.container(38, cardH / 2);
+        const img = this.scene.add.image(0, 0, spriteKey);
         const maxDim = Math.max(img.width, img.height);
-        const targetSize = 42;
+        const stageScaleMult =
+          (item as any).id === 'sparrow_0'
+            ? 0.65
+            : (item as any).id === 'sparrow_1'
+            ? 0.82
+            : (item as any).id === 'sparrow_3'
+            ? 1.05
+            : 0.95;
+        const targetSize = 42 * stageScaleMult;
         const scale = maxDim > 0 ? targetSize / maxDim : 0.8;
         img.setScale(scale);
-        icon = img;
+        avatarC.add(img);
+        const wingKey = spriteKey.replace(/^bird_/, 'wing_');
+        if (spriteKey.startsWith('bird_') && this.scene.textures.exists(wingKey)) {
+          const wingImg = this.scene.add.image(-3 * stageScaleMult, 2 * stageScaleMult, wingKey).setScale(scale * 0.95);
+          avatarC.add(wingImg);
+        }
+        if ((item as any).hasCrown && this.scene.textures.exists('crown')) {
+          const cr = this.scene.add.image(2, -16, 'crown').setScale(0.5);
+          avatarC.add(cr);
+        }
+        icon = avatarC;
       } else {
         icon = this.scene.add.text(38, cardH / 2, '🐦', { fontSize: '24px' }).setOrigin(0.5);
       }
@@ -369,30 +388,31 @@ export class LogbookUI {
 
     detailC.add(g);
 
-    // Avatar Graphic / Sprite
+    // Avatar Graphic (always uses studio-baked 3D model portrait, never old 2D sprite-sheet anims!)
     const spriteKey = (item as any).spriteKey;
-    const animKey = (item as any).animKey;
     const hasCrown = (item as any).hasCrown;
 
-    if (animKey && this.scene.anims.exists(animKey)) {
-      const spr = this.scene.add.sprite(pedX, pedY, animKey).play(animKey);
-      spr.setScale((item as any).scale ?? 0.85);
-      detailC.add(spr);
-      if (hasCrown && this.scene.textures.exists('crown')) {
-        const crown = this.scene.add.image(pedX + 4, pedY - 36, 'crown').setScale(0.85).setRotation(0.2);
-        detailC.add(crown);
-      }
-    } else if (this.scene.textures.exists(spriteKey)) {
-      const img = this.scene.add.image(pedX, pedY, spriteKey);
+    if (this.scene.textures.exists(spriteKey)) {
+      const avatarWrap = this.scene.add.container(pedX, pedY);
+      const img = this.scene.add.image(0, 0, spriteKey);
       const maxDim = Math.max(img.width, img.height);
-      const targetSize = 82;
+      const targetSize = 88;
       const scale = maxDim > 0 ? targetSize / maxDim : 1.0;
       img.setScale(scale);
-      detailC.add(img);
+      avatarWrap.add(img);
       if (hasCrown && this.scene.textures.exists('crown')) {
-        const crown = this.scene.add.image(pedX + 4, pedY - 36, 'crown').setScale(0.85).setRotation(0.2);
-        detailC.add(crown);
+        const crown = this.scene.add.image(4, -36, 'crown').setScale(0.85).setRotation(0.2);
+        avatarWrap.add(crown);
       }
+      this.scene.tweens.add({
+        targets: avatarWrap,
+        y: pedY - 5,
+        duration: 1200,
+        yoyo: true,
+        repeat: -1,
+        ease: 'Sine.easeInOut',
+      });
+      detailC.add(avatarWrap);
     }
 
     // Title & Header Information (Top-Right of detail card)

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import Phaser from 'phaser';
 import { getSharedRenderer } from './Stage3D';
-import { Songbird3D } from './bird3d';
+import { Songbird3D, apply3DColorVariant } from './bird3d';
 import type { BirdColorVariant } from './data';
 import { Hedgehog3D } from './hedgehog3d';
 import { Squirrel3D } from './squirrel3d';
@@ -247,7 +247,7 @@ function buildEnclosure(kind: HabitatKind): THREE.Group {
   return g;
 }
 
-function createCreature(
+export function createCreature(
   slot: ShopHabitatSlot,
   motion?: { vx: number; vy: number; flying: boolean }
 ): { group: THREE.Group; tick: (dt: number, t: number) => void } {
@@ -256,40 +256,57 @@ function createCreature(
   const mvy = () => motion?.vy ?? 0;
   const mfly = () => motion?.flying ?? false;
   if (slot.isBird) {
+    const cv = slot.colorVariant ?? 'normal';
     if (key === 'mantis') {
       const m = new Mantis3D();
       m.group.scale.setScalar(0.95);
       m.group.position.set(0, -0.52, 0);
+      apply3DColorVariant(m.group, cv, 0);
       return {
         group: m.group,
-        tick: (dt) => m.syncFromGame({ dir: 1, flying: false, eatApproach: 0 }, dt),
+        tick: (dt, t) => {
+          m.syncFromGame({ dir: 1, flying: false, eatApproach: 0 }, dt);
+          apply3DColorVariant(m.group, cv, t);
+        },
       };
     }
     if (key === 'chameleon') {
       const m = new Chameleon3D();
       m.group.scale.setScalar(0.95);
       m.group.position.set(0, -0.54, 0);
+      if (cv !== 'normal') apply3DColorVariant(m.group, cv, 0);
       return {
         group: m.group,
-        tick: (dt) => m.syncFromGame({ dir: 1, vx: 0, vy: 0, eatApproach: 0 }, dt),
+        tick: (dt, t) => {
+          m.syncFromGame({ dir: 1, vx: 0, vy: 0, eatApproach: 0 }, dt);
+          if (cv !== 'normal') apply3DColorVariant(m.group, cv, t);
+        },
       };
     }
     if (key === 'horned_frog') {
       const m = new HornedFrog3D();
       m.group.scale.setScalar(1.22);
       m.group.position.set(0, -0.56, 0);
+      apply3DColorVariant(m.group, cv, 0);
       return {
         group: m.group,
-        tick: (dt) => m.syncFromGame({ dir: 1, vx: mvx(), vy: mvy() }, dt),
+        tick: (dt, t) => {
+          m.syncFromGame({ dir: 1, vx: mvx(), vy: mvy() }, dt);
+          apply3DColorVariant(m.group, cv, t);
+        },
       };
     }
     if (key === 'tree_monitor') {
       const m = new TreeMonitor3D();
       m.group.scale.setScalar(0.95);
       m.group.position.set(0.08, -0.54, 0);
+      apply3DColorVariant(m.group, cv, 0);
       return {
         group: m.group,
-        tick: (dt) => m.syncFromGame({ dir: 1, vx: mvx(), vy: mvy() }, dt),
+        tick: (dt, t) => {
+          m.syncFromGame({ dir: 1, vx: mvx(), vy: mvy() }, dt);
+          apply3DColorVariant(m.group, cv, t);
+        },
       };
     }
     const bird = new Songbird3D({
@@ -1038,7 +1055,7 @@ const PORTRAIT_POSE_OVERRIDES: Record<string, { yaw?: number; pitch?: number; sc
 };
 
 /** Computes a bounding box over visible meshes only (ignoring hidden tongues/auras). */
-function computeVisibleBox3(root: THREE.Object3D): THREE.Box3 {
+export function computeVisibleBox3(root: THREE.Object3D): THREE.Box3 {
   const box = new THREE.Box3();
   const meshBox = new THREE.Box3();
   root.traverse((o) => {

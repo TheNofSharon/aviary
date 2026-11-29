@@ -254,12 +254,14 @@ export interface Difficulty {
 export function difficulty(level: number): Difficulty {
   const ws = getWorldAndStage(level);
 
-  // World 1-1 is a peaceful tutorial with NO predators!
+  // World 1-1: Guided tutorial stage with a gentle introductory Scout Hawk wave!
   if (ws.worldId === 1 && ws.stageNum === 1) {
     return {
-      firstWaveDelay: 999999,
-      waveInterval: 999999,
-      getWaveEnemies: () => [],
+      firstWaveDelay: 38,
+      waveInterval: 54,
+      getWaveEnemies: (waveIndex: number) => [
+        { kind: 'hawk', hp: 10 + waveIndex * 2, label: 'Scout Hawk' },
+      ],
     };
   }
 
@@ -835,8 +837,8 @@ export function recordEmporiumPurchase(slotId: string) {
  * Returns the daily slots featured in Clara's Bird Emporium (matching Insaniquarium's Fish Emporium).
  * - Slot A: Basic Songbird (Sparrow) - 25 Gems (Never sells out)
  * - Slot B: Peregrine Falcon (Carnivore) - 100 Gems (Never sells out)
- * - Slots C, D, E, F: Daily rotating species from the catalogue (500, 1,000, 10,000, 25,000 Gems).
- *   Runs out upon purchase until tomorrow.
+ * - Slots C, D, E, F: Daily rotating species, one per price tier (500 Common/Rare, 1,000 Rare,
+ *   10,000 Exotic/Legendary, 25,000 Legendary). Runs out upon purchase until tomorrow.
  * - Upgrade Slot: Elixir of Growth - 20,000 Gems. Runs out upon purchase until tomorrow.
  * - Backdrop Slot: Sanctuary Wallpaper - 15,000 Gems. Runs out upon purchase until tomorrow.
  */
@@ -877,14 +879,25 @@ export function getDailyEmporiumSlots(dateStr?: string): EmporiumSlotDef[] {
 
   // Remaining pool for daily rotating slots C, D, E, F:
   // 7 species: canary, mama, tree_creeper, toucan, owl, infiltrator, phoenix
+  // Insaniquarium-style price tiers: each rotating slot draws from its own rarity tier,
+  // so the pricey slots always hold the rarest animals.
+  //   F (25,000): Legendary   E (10,000): Exotic or Legendary
+  //   D (1,000):  Rare        C (500):    Common or Rare
   const rotatingPool = BIRD_CATALOGUE.filter((b) => b.key !== 'sparrow' && b.key !== 'piranha_finch');
   const pool = [...rotatingPool];
-  const chosen: BirdSpeciesDef[] = [];
-  while (chosen.length < 4 && pool.length > 0) {
+  const pick = (tiers: string[]): BirdSpeciesDef => {
+    let cands = pool.filter((b) => tiers.includes(b.rarity));
+    if (cands.length === 0) cands = pool; // safety fallback if a tier runs dry
     hash = (hash * 1664525 + 1013904223) >>> 0;
-    const idx = hash % pool.length;
-    chosen.push(pool.splice(idx, 1)[0]);
-  }
+    const sp = cands[hash % cands.length];
+    pool.splice(pool.indexOf(sp), 1);
+    return sp;
+  };
+  const chF = pick(['Legendary']);
+  const chE = pick(['Exotic', 'Legendary']);
+  const chD = pick(['Rare']);
+  const chC = pick(['Common', 'Rare']);
+  const chosen: BirdSpeciesDef[] = [chC, chD, chE, chF];
 
   // Slot C features a Premier Daily Mutation: Rainbow (Color-Changing) or Translucent!
   const premierVariant: BirdColorVariant = (hash % 2 === 0) ? 'rainbow' : 'translucent';

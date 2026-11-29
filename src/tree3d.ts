@@ -37,9 +37,9 @@ function getVolumetricLeafGeo(): THREE.BufferGeometry {
   if (cachedVolumetricLeafGeo) return cachedVolumetricLeafGeo;
 
   // 10x6 subdivisions keeps the leaf silhouette/arch/cup intact while cutting each blade
-  // from 768 to 240 triangles; foliage is the heaviest part of the whole scene.
-  const segU = 10; // along length (0 = petiole base -> 1 = pointed tip)
-  const segV = 6; // across width (-1 = left margin -> 0 = midrib -> +1 = right margin)
+  // Sculpted single-sheet double-sided arched & cupped botanical blade (segU=6, segV=4 = 48 tris vs 240).
+  const segU = 6; // along length (0 = petiole base -> 1 = pointed tip)
+  const segV = 4; // across width (-1 = left margin -> 0 = midrib -> +1 = right margin)
   const verts: number[] = [];
   const cols: number[] = [];
   const indices: number[] = [];
@@ -50,78 +50,49 @@ function getVolumetricLeafGeo(): THREE.BufferGeometry {
   const cVein = new THREE.Color(0.96, 1.02, 0.78);
   const tmp = new THREE.Color();
 
-  // Build upper and lower leaf cuticles meeting cleanly at the margin
-  for (let side = 0; side < 2; side++) {
-    const isTop = side === 0;
-    for (let iu = 0; iu <= segU; iu++) {
-      const u = iu / segU; // 0 .. 1
-      // Ovate botanical leaf width profile: narrow petiole at u=0, widest at u=0.38, acuminate drip-tip at u=1
-      const bladeU = THREE.MathUtils.clamp((u - 0.06) / 0.94, 0, 1);
-      const widthProfile =
-        u < 0.06
-          ? 0.028
-          : Math.sin(Math.pow(bladeU, 0.68) * Math.PI) * (1 - 0.18 * bladeU) * 0.36;
+  for (let iu = 0; iu <= segU; iu++) {
+    const u = iu / segU; // 0 .. 1
+    // Ovate botanical leaf width profile: narrow petiole at u=0, widest at u=0.38, acuminate drip-tip at u=1
+    const bladeU = THREE.MathUtils.clamp((u - 0.06) / 0.94, 0, 1);
+    const widthProfile =
+      u < 0.06
+        ? 0.028
+        : Math.sin(Math.pow(bladeU, 0.68) * Math.PI) * (1 - 0.18 * bladeU) * 0.36;
 
-      // Graceful longitudinal arch + downward drip tip
-      const archY = Math.sin(u * Math.PI * 0.86) * 0.11 - Math.pow(u, 2.3) * 0.13;
+    // Graceful longitudinal arch + downward drip tip
+    const archY = Math.sin(u * Math.PI * 0.86) * 0.11 - Math.pow(u, 2.3) * 0.13;
 
-      for (let iv = 0; iv <= segV; iv++) {
-        const v = (iv / segV) * 2 - 1; // -1 .. +1
-        const absV = Math.abs(v);
-        const x = v * widthProfile;
-        const z = u;
+    for (let iv = 0; iv <= segV; iv++) {
+      const v = (iv / segV) * 2 - 1; // -1 .. +1
+      const absV = Math.abs(v);
+      const x = v * widthProfile;
+      const z = u;
 
-        // Margin wave (subtle organic serration/undulation)
-        const marginWave =
-          u > 0.08 ? Math.sin(u * 22) * 0.012 * Math.pow(absV, 1.5) * Math.sin(bladeU * Math.PI) : 0;
+      // Margin wave + raised midrib along v=0 + cupped lamina
+      const marginWave =
+        u > 0.08 ? Math.sin(u * 18) * 0.011 * absV * Math.sin(bladeU * Math.PI) : 0;
+      const midrib = 0.024 * (1 - absV) * (1 - 0.65 * u);
+      const cupY = absV * 0.052 * Math.sin(bladeU * Math.PI);
 
-        // Raised midrib along v=0 + herringbone lateral veins
-        const midrib = 0.022 * Math.exp(-Math.pow(v / 0.16, 2)) * (1 - 0.65 * u);
-        const latVein =
-          u > 0.08
-            ? 0.0075 *
-              Math.pow(Math.max(0, Math.cos((u * 18 - absV * 5.5) * Math.PI)), 2) *
-              (1 - absV * 0.7) *
-              Math.sin(bladeU * Math.PI)
-            : 0;
+      const y = archY + cupY + marginWave + midrib;
+      verts.push(x, y, z);
 
-        // Lenticular thickness tapering to 0 at margins (|v|=1) and tip (u=1)
-        const lenticular = 0.014 * (1 - v * v) * Math.sin(u * Math.PI);
-        const cupY = Math.pow(absV, 1.45) * 0.052 * Math.sin(bladeU * Math.PI);
-
-        const surfaceOffset = isTop
-          ? lenticular + midrib + latVein
-          : -lenticular * 0.6 - midrib * 0.5;
-
-        const y = archY + cupY + marginWave + surfaceOffset;
-        verts.push(x, y, z);
-
-        // Smooth botanical vertex coloring (deep at stem, rich across lamina, highlighted along midrib & tip)
-        tmp.copy(cBase).lerp(cMid, Math.min(1, u * 1.45)).lerp(cTip, Math.pow(u, 1.8) * 0.55);
-        const veinMix = Math.exp(-Math.pow(v / 0.14, 2)) * (1 - u * 0.5) * 0.35;
-        tmp.lerp(cVein, veinMix);
-        if (!isTop) tmp.multiplyScalar(0.82);
-        cols.push(tmp.r, tmp.g, tmp.b);
-      }
+      // Smooth botanical vertex coloring (deep at stem, rich across lamina, highlighted along midrib & tip)
+      tmp.copy(cBase).lerp(cMid, Math.min(1, u * 1.45)).lerp(cTip, Math.pow(u, 1.8) * 0.55);
+      const veinMix = (1 - absV) * (1 - u * 0.5) * 0.35;
+      tmp.lerp(cVein, veinMix);
+      cols.push(tmp.r, tmp.g, tmp.b);
     }
   }
 
   const rowStride = segV + 1;
-  const sideStride = (segU + 1) * rowStride;
-  for (let side = 0; side < 2; side++) {
-    const base = side * sideStride;
-    for (let iu = 0; iu < segU; iu++) {
-      for (let iv = 0; iv < segV; iv++) {
-        const a = base + iu * rowStride + iv;
-        const b = a + 1;
-        const c = a + rowStride;
-        const d = c + 1;
-        if (side === 0) {
-          indices.push(a, c, b, b, c, d);
-        } else {
-          indices.push(a, b, c, b, d, c);
-        }
-      }
+  for (let iu = 0; iu < segU; iu++) {
+    for (let iv = 0; iv < segV; iv++) {
+      const a = iu * rowStride + iv;
+      const b = a + 1;
+      const c = a + rowStride;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
     }
   }
 
@@ -144,12 +115,9 @@ function getPineNeedleBoughGeo(): THREE.BufferGeometry {
   shape.bezierCurveTo(-0.22, 0.45, -0.14, 0.12, 0, 0);
 
   const g = new THREE.ExtrudeGeometry(shape, {
-    depth: 0.032,
-    bevelEnabled: true,
-    bevelThickness: 0.02,
-    bevelSize: 0.02,
-    bevelSegments: 2,
-    curveSegments: 12,
+    depth: 0.028,
+    bevelEnabled: false,
+    curveSegments: 5,
     steps: 1,
   });
   g.rotateX(Math.PI / 2);
@@ -205,11 +173,8 @@ function getSakuraPetalGeo(): THREE.BufferGeometry {
   shape.bezierCurveTo(-0.26, 0.55, -0.18, 0.12, 0, 0);
   const g = new THREE.ExtrudeGeometry(shape, {
     depth: 0.016,
-    bevelEnabled: true,
-    bevelThickness: 0.012,
-    bevelSize: 0.014,
-    bevelSegments: 2,
-    curveSegments: 10,
+    bevelEnabled: false,
+    curveSegments: 5,
   });
   g.rotateX(Math.PI / 2);
   g.computeVertexNormals();
@@ -277,11 +242,22 @@ function getLeafMat(color: number, roughness: number, metalness: number): THREE.
   const key = `${color}|${roughness}|${metalness}`;
   let m = leafMatCache.get(key);
   if (!m) {
-    m = new THREE.MeshStandardMaterial({ color, vertexColors: true, roughness, metalness });
+    m = new THREE.MeshStandardMaterial({
+      color,
+      vertexColors: true,
+      roughness,
+      metalness,
+      side: THREE.DoubleSide,
+    });
     leafMatCache.set(key, m);
   }
   return m;
 }
+
+let sharedSakuraPetalMat: THREE.MeshStandardMaterial | null = null;
+let sharedSakuraStamenMat: THREE.MeshStandardMaterial | null = null;
+let sharedSakuraStamenGeo: THREE.SphereGeometry | null = null;
+const vineMatCache = new Map<number, THREE.MeshStandardMaterial>();
 
 export function buildLeafSprayCluster3D(
   rxPx: number,
@@ -315,21 +291,19 @@ export function buildLeafSprayCluster3D(
       ? getPineNeedleBoughGeo()
       : getVolumetricLeafGeo();
 
-  // If this is a large crown canopy bough (rxPx > 68), compose it from 6 overlapping botanical sub-bouquets
-  // so every individual leaf on the crown has the same crisp, proportional leaf size as the branch sprays!
+  // If this is a large crown canopy bough (rxPx > 68), compose it from 4 overlapping botanical sub-bouquets
+  // so every individual leaf on the crown has crisp, proportional leaf size with low triangle overhead!
   if (rxPx > 68 && !isBasalt) {
     const subBouquets: [number, number, number, number][] = [
-      [0, 0.14, 0.08, 0.56],
-      [-0.44, -0.06, 0.04, 0.5],
-      [0.44, -0.06, 0.04, 0.5],
-      [-0.24, 0.22, -0.1, 0.48],
-      [0.24, 0.22, -0.1, 0.48],
-      [0, -0.16, 0.14, 0.46],
+      [0, 0.16, 0.08, 0.62],
+      [-0.42, -0.05, 0.04, 0.56],
+      [0.42, -0.05, 0.04, 0.56],
+      [0, -0.14, 0.14, 0.52],
     ];
     subBouquets.forEach(([ox, oy, oz, sc], idx) => {
       const sub = buildLeafSprayCluster3D(
-        Math.min(62, rxPx * sc),
-        Math.min(46, ryPx * sc),
+        Math.min(64, rxPx * sc),
+        Math.min(48, ryPx * sc),
         colors,
         pxPerUnit,
         foliageType,
@@ -343,7 +317,7 @@ export function buildLeafSprayCluster3D(
   }
 
   // Layered botanical shingle arrangement (3 concentric tiers: lower shade skirt, middle fullness fan, upper sunlit rosette)
-  const leafCount = isBasalt ? 16 : isPine ? 30 : 36;
+  const leafCount = isBasalt ? 12 : isPine ? 20 : 24;
   const goldenAngle = 2.3999632;
 
   for (let i = 0; i < leafCount; i++) {
@@ -362,7 +336,7 @@ export function buildLeafSprayCluster3D(
 
     const leaf = new THREE.Mesh(bladeGeo, mat);
     // Anchor leaf petiole inside the bough so blades shingle outward naturally like real tree foliage
-    leaf.position.set(dx * rx * 0.42, dy * ry * 0.46, dz * rz * 0.42);
+    leaf.position.set(dx * rx * 0.4, dy * ry * 0.45, dz * rz * 0.4);
 
     const outYaw = Math.atan2(dx, dz);
     leaf.rotation.order = 'YXZ';
@@ -374,30 +348,33 @@ export function buildLeafSprayCluster3D(
       : 0.52 - domeU * 0.58 + camFacingBias + Math.cos(i * 1.7) * 0.06;
     leaf.rotation.z = Math.sin(i * 1.9 + seedOffset) * 0.16;
 
-    const baseLeafUnit = Math.min(1.15, Math.max(0.55, Math.max(rx, ry) * 0.82));
+    const baseLeafUnit = Math.min(1.28, Math.max(0.62, Math.max(rx, ry) * 0.96));
     const bladeLen = (0.58 + (1 - t * 0.28) * 0.34) * baseLeafUnit;
-    const bladeWid = bladeLen * (isBlossom ? 1.18 : isPine ? 0.88 : 1.12);
-    leaf.scale.set(bladeWid, bladeLen * 0.75, bladeLen);
-    leaf.castShadow = true;
-    leaf.receiveShadow = true;
+    const bladeWid = bladeLen * (isBlossom ? 1.22 : isPine ? 0.92 : 1.16);
+    leaf.scale.set(bladeWid, bladeLen * 0.78, bladeLen);
+    leaf.castShadow = false;
+    leaf.receiveShadow = false;
     grp.add(leaf);
   }
 
   // Sakura / Blossom clusters get sculpted 5-petal 3D cherry blossom flowers with golden stamens
   if (isBlossom) {
     const petalGeo = getSakuraPetalGeo();
-    const petalMat = new THREE.MeshStandardMaterial({
+    const petalMat = (sharedSakuraPetalMat ??= new THREE.MeshStandardMaterial({
       color: 0xfff1f2,
       emissive: 0xf472b6,
       emissiveIntensity: 0.12,
       roughness: 0.38,
-    });
-    const stamenMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.35 });
-    const stamenGeo = new THREE.SphereGeometry(0.036, 8, 6);
+    }));
+    const stamenMat = (sharedSakuraStamenMat ??= new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      roughness: 0.35,
+    }));
+    const stamenGeo = (sharedSakuraStamenGeo ??= new THREE.SphereGeometry(0.036, 6, 5));
 
-    for (let f = 0; f < 6; f++) {
+    for (let f = 0; f < 5; f++) {
       const fa = f * goldenAngle + seedOffset + 0.5;
-      const ft = 0.28 + (f / 6) * 0.62;
+      const ft = 0.28 + (f / 5) * 0.62;
       const flowerGrp = new THREE.Group();
       const fx = Math.cos(fa) * rx * 0.68 * Math.sqrt(1 - ft * 0.35);
       const fy = (ft - 0.25) * ry * 0.76 + 0.06;
@@ -422,9 +399,14 @@ export function buildLeafSprayCluster3D(
 
   // Mangrove / Kapok / Moss-Vines get hanging 3D leaf-draped liana tendrils
   if (isVine) {
-    const vineCount = 3;
+    let vineMat = vineMatCache.get(colors.leafDark);
+    if (!vineMat) {
+      vineMat = new THREE.MeshStandardMaterial({ color: colors.leafDark, roughness: 0.7 });
+      vineMatCache.set(colors.leafDark, vineMat);
+    }
+    const vineCount = 2;
     for (let v = 0; v < vineCount; v++) {
-      const vx = ((v - 1) * 0.46 + Math.sin(seedOffset + v) * 0.12) * rx;
+      const vx = ((v - 0.5) * 0.55 + Math.sin(seedOffset + v) * 0.12) * rx;
       const vz = Math.cos(seedOffset + v * 2.1) * 0.25 * rz - 0.1;
       const vineLen = ry * (0.95 + (v % 2) * 0.35);
       const vCurve = new THREE.CatmullRomCurve3([
@@ -436,20 +418,17 @@ export function buildLeafSprayCluster3D(
         ),
         new THREE.Vector3(vx - Math.cos(v + seedOffset) * 0.06, -ry * 0.12 - vineLen, vz),
       ]);
-      const vGeo = new THREE.TubeGeometry(vCurve, 10, 0.024, 6, false);
-      const vMesh = new THREE.Mesh(
-        vGeo,
-        new THREE.MeshStandardMaterial({ color: colors.leafDark, roughness: 0.7 })
-      );
+      const vGeo = new THREE.TubeGeometry(vCurve, 7, 0.024, 5, false);
+      const vMesh = new THREE.Mesh(vGeo, vineMat);
       grp.add(vMesh);
 
-      for (let vl = 1; vl <= 5; vl++) {
-        const u = vl / 5.2;
+      for (let vl = 1; vl <= 4; vl++) {
+        const u = vl / 4.2;
         const pt = vCurve.getPointAt(u);
         const vLeaf = new THREE.Mesh(bladeGeo, vl % 2 === 0 ? matLight : matMid);
         vLeaf.position.copy(pt);
         vLeaf.rotation.set(0.55, (vl % 2 === 0 ? 1 : -1) * 1.15, 0);
-        vLeaf.scale.setScalar(0.28 * Math.min(rx, 1.2));
+        vLeaf.scale.setScalar(0.32 * Math.min(rx, 1.2));
         grp.add(vLeaf);
       }
     }

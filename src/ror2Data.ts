@@ -147,11 +147,11 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
     attachMesh: (head, _body, stack) => {
       if (stack > 1) return null;
       const m = new THREE.Mesh(
-        new THREE.ConeGeometry(0.14, 0.72, 8),
-        new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 })
+        new THREE.ConeGeometry(0.16, 0.78, 8),
+        new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.75 })
       );
-      m.position.set(-0.15, 0.86, 0.12);
-      m.rotation.z = 0.42;
+      m.position.set(0, 0.48, 0.08);
+      m.rotation.x = 0.38;
       head.add(m);
       return m;
     },
@@ -167,16 +167,15 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
       if (stack > 1) return null;
       const grp = new THREE.Group();
       const rim = new THREE.Mesh(
-        new THREE.TorusGeometry(0.24, 0.045, 10, 20),
+        new THREE.TorusGeometry(0.24, 0.05, 10, 20),
         new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.8, roughness: 0.2 })
       );
       const glass = new THREE.Mesh(
         new THREE.CircleGeometry(0.21, 16),
-        new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.65, side: THREE.DoubleSide })
+        new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.7, side: THREE.DoubleSide })
       );
       grp.add(rim, glass);
-      grp.position.set(0.68, 0.14, 0.36);
-      grp.rotation.y = Math.PI * 0.35;
+      grp.position.set(0.26, 0.08, -0.32);
       head.add(grp);
       return grp;
     },
@@ -187,16 +186,16 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
     icon: '🪽',
     rarity: 'Common',
     color: 0xfde047,
-    desc: '+16% Move Speed & Jump Boost',
+    desc: '+16% Move Speed & +1 Extra Jump',
     attachMesh: (_head, body, stack) => {
       if (stack > 1) return null;
       const grp = new THREE.Group();
-      const mat = new THREE.MeshStandardMaterial({ color: 0xfde047, emissive: 0xca8a04, emissiveIntensity: 0.5 });
+      const mat = new THREE.MeshStandardMaterial({ color: 0xfde047, emissive: 0xca8a04, emissiveIntensity: 0.65 });
       for (const s of [-1, 1]) {
-        const vane = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.08, 0.35), mat);
-        vane.position.set(-0.35, 1.85, s * 0.68);
-        vane.rotation.y = s * -0.45;
-        vane.rotation.z = 0.35;
+        const vane = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.09, 0.36), mat);
+        vane.position.set(s * 0.62, 0.38, 0.08);
+        vane.rotation.z = s * 0.38;
+        vane.rotation.y = s * -0.25;
         grp.add(vane);
       }
       body.add(grp);
@@ -214,12 +213,12 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
       if (stack > 1) return null;
       const grp = new THREE.Group();
       const tank = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.18, 0.18, 0.58, 12),
-        new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 0.65 })
+        new THREE.CylinderGeometry(0.2, 0.2, 0.64, 12),
+        new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 0.75 })
       );
-      tank.rotation.z = 0.25;
+      tank.rotation.z = Math.PI * 0.5;
       grp.add(tank);
-      grp.position.set(-0.75, 1.65, 0);
+      grp.position.set(0, 0.46, 0.22);
       body.add(grp);
       return grp;
     },
@@ -234,10 +233,10 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
     attachMesh: (_head, body, stack) => {
       if (stack > 1) return null;
       const box = new THREE.Mesh(
-        new THREE.BoxGeometry(0.32, 0.32, 0.22),
-        new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x16a34a, emissiveIntensity: 0.5 })
+        new THREE.BoxGeometry(0.24, 0.34, 0.36),
+        new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x16a34a, emissiveIntensity: 0.65 })
       );
-      box.position.set(-0.45, 1.25, 0.58);
+      box.position.set(-0.56, 0.16, 0.14);
       body.add(box);
       return box;
     },
@@ -249,15 +248,15 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
     rarity: 'Uncommon',
     color: 0x06b6d4,
     desc: 'Hits arc Chain Lightning to nearby foes',
-    attachMesh: (_head, body, stack) => {
+    attachMesh: (head, _body, stack) => {
       if (stack > 1) return null;
       const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(0.65, 0.045, 8, 24),
+        new THREE.TorusGeometry(0.62, 0.055, 8, 24),
         new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x06b6d4, emissiveIntensity: 1.0 })
       );
       ring.rotation.x = Math.PI / 2;
-      ring.position.set(0, 2.35, 0);
-      body.add(ring);
+      ring.position.set(0, 0.66, 0);
+      head.add(ring);
       return ring;
     },
   },
@@ -271,11 +270,17 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
     attachMesh: (_head, body, stack) => {
       if (stack > 1) return null;
       const grp = new THREE.Group();
-      const mat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.75, roughness: 0.3 });
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        emissive: 0x92400e,
+        emissiveIntensity: 0.45,
+        metalness: 0.7,
+        roughness: 0.28,
+      });
       for (const s of [-1, 1]) {
-        const pad = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.6), mat);
-        pad.position.set(0.1, 1.95, s * 0.62);
-        pad.rotation.x = s * 0.35;
+        const pad = new THREE.Mesh(new THREE.SphereGeometry(0.34, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.62), mat);
+        pad.position.set(s * 0.62, 0.32, -0.18);
+        pad.rotation.z = s * -0.42;
         grp.add(pad);
       }
       body.add(grp);
@@ -292,10 +297,10 @@ export const ROR2_ITEMS: Ror2ItemDef[] = [
     attachMesh: (head, _body, stack) => {
       if (stack > 1) return null;
       const crown = new THREE.Mesh(
-        new THREE.ConeGeometry(0.18, 0.35, 5),
-        new THREE.MeshStandardMaterial({ color: 0xf43f5e, emissive: 0xe11d48, emissiveIntensity: 0.8 })
+        new THREE.ConeGeometry(0.22, 0.44, 5),
+        new THREE.MeshStandardMaterial({ color: 0xf43f5e, emissive: 0xe11d48, emissiveIntensity: 0.85 })
       );
-      crown.position.set(0.12, 0.92, 0);
+      crown.position.set(0, 0.52, -0.08);
       head.add(crown);
       return crown;
     },
